@@ -1,0 +1,30 @@
+# Rust 编译缓存、插件包和本地联调数据
+/target/
+/packages/
+/.runtime/
+
+# 前端依赖、构建缓存和测试报告
+node_modules/
+/frontend/dist/
+.vite/
+*.tsbuildinfo
+coverage/
+playwright-report/
+test-results/
+
+# 本地配置、凭据及诊断文件
+.env
+.env.*
+!.env.example
+!.env.*.example
+*.pem
+*.key
+*.pfx
+*.log
+
+# 编辑器及操作系统生成的文件
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+Desktop.ini

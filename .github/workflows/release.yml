@@ -1,0 +1,108 @@
+name: 插件打包与发布
+
+on:
+  push:
+    branches: [master]
+    tags: ['v*']
+  pull_request:
+    branches: [master]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: quota-forecast-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref_type == 'branch' }}
+
+env:
+  CARGO_NET_GIT_FETCH_WITH_CLI: 'true'
+  RUST_MIN_STACK: '16777216'
+
+jobs:
+  package:
+    name: 测试并打包 Linux x86-64
+    runs-on: ubuntu-22.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7.0.0
+        with:
+          node-version: '24'
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - name: 核对版本并读取 SDK 对应的打包工具提交
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+          $manifest = Get-Content plugin.json -Raw -Encoding UTF8 | ConvertFrom-Json
+          $frontend = Get-Content frontend/package.json -Raw -Encoding UTF8 | ConvertFrom-Json
+          $metadata = cargo metadata --no-deps --format-version 1 --locked | ConvertFrom-Json
+          $crate = $metadata.packages[0]
+          if ($manifest.version -ne $crate.version -or $manifest.version -ne $frontend.version) {
+            throw '请同步 plugin.json、Cargo.toml 和前端版本号'
+          }
+          if ($env:GITHUB_REF_TYPE -eq 'tag' -and $env:GITHUB_REF_NAME -cne "v$($manifest.version)") {
+            throw '发布标签必须与插件版本一致'
+          }
+          $sdk = $crate.dependencies | Where-Object name -EQ 'gateway-plugin-sdk'
+          if ($sdk.source -notmatch '[?]rev=([0-9a-f]{40})$') { throw 'SDK 必须固定到完整提交号' }
+          "CPR_REV=$($Matches[1])" | Add-Content $env:GITHUB_ENV -Encoding UTF8
+      - name: 前端测试与生产构建
+        working-directory: frontend
+        run: |
+          npm ci --registry=https://registry.npmjs.org --replace-registry-host=always
+          npm test
+          npm run build
+      - name: Rust 检查与测试
+        run: |
+          cargo fmt --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+      - name: 构建插件并使用 CPR 官方 CLI 打包
+        run: |
+          cargo build --release --locked
+          cargo install --locked --git https://github.com/zyycn/codex-proxy-rs.git --rev "$CPR_REV" codex-proxy-plugin-cli
+          cpr-plugin package --manifest plugin.json --binary target/release/cpr-quota-forecast \
+            --target x86_64-unknown-linux-gnu --resource-map web=frontend/dist --output-dir packages
+          cd packages
+          sha256sum --check *.sha256
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: cpr-quota-forecast-linux-x86_64
+          path: |
+            packages/*.tar.gz
+            packages/*.tar.gz.sha256
+          retention-days: 14
+          if-no-files-found: error
+
+  release:
+    name: 发布 GitHub Release
+    needs: package
+    if: github.ref_type == 'tag' && startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+        with:
+          name: cpr-quota-forecast-linux-x86_64
+          path: packages
+      - name: 核对摘要并发布安装包
+        working-directory: packages
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          sha256sum --check *.sha256
+          options=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            options+=(--prerelease --latest=false)
+          fi
+          gh release create "$GITHUB_REF_NAME" *.tar.gz *.tar.gz.sha256 \
+            --repo "$GITHUB_REPOSITORY" --verify-tag --generate-notes \
+            --title "CPR 额度预测 $GITHUB_REF_NAME" "${options[@]}"
