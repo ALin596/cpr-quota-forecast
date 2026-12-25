@@ -27,14 +27,11 @@ export interface Account {
   planType: string | null
   shortExpected?: boolean
   weekExpected?: boolean
-  asOf?: number
-  cacheError?: string
   enabled: boolean
   observed: number | null
   short: WindowData | null
   week: WindowData | null
   hours: [hour: number, model: string, tokens: number | null, usd: number | null][]
-  error?: string
 }
 
 interface Bucket {

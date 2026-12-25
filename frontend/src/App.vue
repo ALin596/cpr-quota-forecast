@@ -12,19 +12,19 @@ import {
 import { forecast, type Account, type Coverage, type WindowData } from './forecast'
 import { stamp, compact, money } from './format'
 import {
-  directory,
-  readQuota,
+  loadSnapshot,
+  type Action,
   refreshQuota,
   saveSettings,
-  usage,
   type Settings,
   type Snapshot,
 } from './api/modules/quota'
 import Trend from './Trend.vue'
 import MultiSelect from './MultiSelect.vue'
 
-const accounts = shallowRef<Account[]>([])
-const now = ref(0)
+const snapshot = shallowRef<Snapshot>()
+const accounts = computed(() => snapshot.value?.accounts ?? [])
+const now = computed(() => snapshot.value?.now ?? 0)
 const tabs = ['预测概览', '参数配置'] as const
 const tab = ref<(typeof tabs)[number]>('预测概览')
 const settings = ref<Settings>({
@@ -35,12 +35,15 @@ const settings = ref<Settings>({
   model: '',
   days: 28,
   interval: 5,
-  auto: true,
 })
 const defaults = ref<Settings>({ ...settings.value })
 const version = ref<number | null>(null)
 const initialized = ref(false)
-const snapshot = shallowRef<Snapshot>()
+const running = ref(false)
+const progress = ref('')
+const syncError = ref('')
+let reading = false
+let requestId = 0
 const percent = ref(false)
 const dark = ref(false)
 const busy = ref('')
@@ -48,6 +51,7 @@ const error = ref('')
 const report = ref('')
 const confirmation = ref<Account[]>([])
 let timer: number
+let lastCheck = Date.now()
 let disposed = false
 const groupOptions = computed(() => {
   const options = new Map<string, { id: string; name: string; count: number }>()
@@ -100,7 +104,6 @@ const firstGap = computed(() => points.value.find((p) => p.gap > 0))
 const lowest = computed(() =>
   points.value.length ? points.value.reduce((a, b) => (a.available <= b.available ? a : b)) : null,
 )
-const failed = computed(() => accounts.value.filter((a) => a.error).length)
 const expired = (a: Account) => [a.short, a.week].some((w) => w?.reset && w.reset <= now.value)
 const expiredList = computed(() => selected.value.filter(expired))
 const remaining = (w: WindowData | null) => (w?.used == null ? null : Math.max(0, 100 - w.used))
@@ -114,57 +117,42 @@ const theme = () => {
   dark.value = window.codexProxyPlugin?.theme === 'dark'
 }
 
-/** @param mode 首次打开先恢复快照，主动同步始终重读宿主 @returns 更新本页数据，错误保留在提示栏 */
-async function sync(mode: 'open' | 'sync' | 'rebuild' = 'sync') {
-  if (busy.value || disposed) return
-  error.value = ''
-  busy.value = '读取账号'
+/**
+ * @param action 页面轮询只读取已发布版本，手动操作才要求宿主执行同步
+ * @returns 同一轮的账号和预测基准时间一起切换，失败时保留上一轮
+ */
+async function sync(action: Action = 'sync') {
+  if (busy.value || disposed || (reading && action === 'snapshot')) return
+  const id = ++requestId
+  const polling = action === 'snapshot'
+  if (polling) reading = true
+  else {
+    error.value = ''
+    busy.value = action === 'rebuild' ? '重建历史缓存' : '同步数据'
+  }
   try {
-    const data = await directory()
+    const data = await loadSnapshot(action, now.value || undefined)
+    // 手动操作可能在轮询请求返回前完成，旧响应不能覆盖更新的版本。
+    if (disposed || id !== requestId || (polling && busy.value)) return
     if (!initialized.value) {
-      version.value = data.version
+      version.value = data.version ?? null
       defaults.value = data.settings ?? defaults.value
       settings.value = { ...defaults.value }
       initialized.value = true
     }
-    const previous = new Map(accounts.value.map((a) => [a.id, a]))
-    const rows = data.accounts.map((a): Account => ({
-      hours: [],
-      short: null,
-      week: null,
-      observed: null,
-      ...previous.get(a.id),
-      ...a,
-    }))
-    accounts.value = rows
-    if (mode === 'open') {
-      await readQuota(rows, true, (list, done) => {
-        accounts.value = list
-        busy.value = '读取快照 ' + done + ' / ' + list.length
-      })
-      now.value = Date.now()
-      const cached = accounts.value.filter((a) => a.asOf)
-      if (cached.length === rows.length && cached.length) {
-        const last = Math.min(...cached.map((a) => a.asOf!))
-        report.value = '已载入 ' + stamp(last) + ' 的缓存'
-        if (Date.now() - last < 60_000) return
-      }
-      if (!defaults.value.auto) return
-    }
-    busy.value = '同步历史用量'
-    const dataSet = await usage(mode === 'rebuild')
-    snapshot.value = dataSet
-    now.value = dataSet.now
-    const withHours = accounts.value.map((a) => ({ ...a, hours: dataSet.hours[a.id] ?? [] }))
-    await readQuota(withHours, false, (list, done) => {
-      accounts.value = list
-      busy.value = '估算额度 ' + done + ' / ' + list.length
-    })
-    if (report.value.startsWith('已载入')) report.value = ''
+    running.value = data.running
+    progress.value = data.progress ? data.progress.join(' / ') : ''
+    syncError.value = data.error
+      ? '同步失败 · ' + data.error
+      : data.warning ? '快照保存失败 · ' + data.warning : ''
+    if (data.snapshot) snapshot.value = data.snapshot
   } catch (e) {
-    error.value = '同步失败 · ' + String(e)
+    if (!disposed && id === requestId) {
+      syncError.value = (polling ? '读取快照失败 · ' : '同步失败 · ') + String(e)
+    }
   } finally {
-    busy.value = ''
+    if (polling) reading = false
+    else busy.value = ''
   }
 }
 
@@ -193,7 +181,6 @@ function coverageText({ total, missing }: Coverage) {
 /** @param a 账号快照 @param index 依次为短窗和周窗口 @returns 当前窗口可用量或具体缺失原因 */
 function showWindow(a: Account, index: number) {
   const w = windows(a)[index]
-  if (a.error && !w) return '读取失败'
   if (!w) {
     if (index ? a.weekExpected : a.shortExpected) return '窗口缺失'
     return windows(a)[1 - index]?.confirmed ? '无此窗口' : '暂无观测'
@@ -201,7 +188,6 @@ function showWindow(a: Account, index: number) {
   if (!w.reset || w.used === null) return '观测不完整'
   if (w.reset <= now.value) return '观测已过期'
   if (w.remainingUsd !== null) return money(w.remainingUsd)
-  if (a.error) return '读取失败'
   return w.reason ?? '等待有效观测'
 }
 
@@ -224,27 +210,25 @@ async function queryUpstream() {
   report.value =
     '上游查询完成 · 成功 ' + (done - errors.length) + '，失败 ' + errors.length + ' ' + errors.join('、')
   busy.value = ''
-  await sync()
+  await sync('afterRefresh')
 }
 
-// 页面隐藏期间暂停轮询，恢复可见时补读过期快照。定时任务只读 CPR。
+// 页面恢复可见时追上最新版本，后台维护由宿主独立调度。
 function updateVisible() {
-  const minutes = defaults.value.interval
-  if (
-    initialized.value &&
-    minutes &&
-    !document.hidden &&
-    !confirmation.value.length &&
-    Date.now() - now.value >= minutes * 60000
-  )
-    void sync()
+  if (!document.hidden && !confirmation.value.length) void sync('snapshot')
 }
 onMounted(() => {
   theme()
   window.addEventListener('codex-proxy-themechange', theme)
   document.addEventListener('visibilitychange', updateVisible)
-  timer = window.setInterval(updateVisible, 15000)
-  void sync('open')
+  timer = window.setInterval(() => {
+    const waiting = !snapshot.value && defaults.value.interval && !syncError.value
+    if (running.value || waiting || Date.now() - lastCheck >= 15000) {
+      lastCheck = Date.now()
+      updateVisible()
+    }
+  }, 2000)
+  void sync('snapshot')
 })
 // 插件切换或卸载时终止轮询并释放宿主事件监听。
 onUnmounted(() => {
@@ -267,12 +251,13 @@ onUnmounted(() => {
         <Clock3 :size="15" />上海时间 · {{ snapshot ? stamp(snapshot.now) + ' 更新' : '本地快照' }}
       </div>
       <div class="actions">
-        <button class="primary" :disabled="!!busy" @click="sync()">
-          <RefreshCw :size="15" :class="{ spin: busy }" />{{ busy || '同步数据' }}
+        <button class="primary" :disabled="!!busy || running" @click="sync()">
+          <RefreshCw :size="15" :class="{ spin: busy || running }" />{{ busy || (running ? '后台同步中 ' + progress : '同步数据') }}
         </button>
       </div>
     </header>
     <div v-if="error" class="notice warn" role="alert">{{ error }}</div>
+    <div v-if="syncError" class="notice warn" role="alert">{{ syncError }}</div>
     <div v-if="report" class="notice" role="status">
       {{ report }}<button @click="report = ''">关闭</button>
     </div>
@@ -316,17 +301,14 @@ onUnmounted(() => {
       </div>
       <small v-if="settings.status !== 'enabled'">停用账号按重新启用后的容量模拟</small>
     </section>
-    <div v-if="failed" class="notice warn">{{ failed }} 个账号额度读取失败，请查看账号额度</div>
-    <div v-if="accounts.some((a) => a.cacheError)" class="notice warn">部分缓存保存失败，请查看账号额度</div>
     <template v-if="tab === '参数配置'">
       <section class="panel">
         <div class="heading"><h2>数据同步</h2></div>
         <div class="filters">
-          <label><input v-model="settings.auto" type="checkbox" /> 打开页面时同步</label>
           <label
-            >页面可见时
+            >后台同步
             <select v-model="settings.interval" aria-label="自动同步间隔">
-              <option v-for="n in [0, 1, 5, 15, 30, 60]" :value="n" :key="n">
+              <option v-for="n in [0, 1, 5, 10, 15, 30, 60]" :value="n" :key="n">
                 {{ n ? '每 ' + n + ' 分钟' : '手动同步' }}
               </option>
             </select>
@@ -335,22 +317,27 @@ onUnmounted(() => {
             保存为默认配置
           </button>
         </div>
-        <div class="foot">自动同步仅读取 CPR 本地记录。默认配置适用于当前插件实例。</div>
+        <div class="foot">关闭页面后仍按所选间隔读取 CPR 本地记录，选择手动同步可关闭后台更新</div>
       </section>
       <section class="panel">
         <div class="heading">
           <h2>历史缓存</h2>
-          <button :disabled="!!busy" @click="sync('rebuild')">重建历史缓存</button>
+          <button :disabled="!!busy || running" @click="sync('rebuild')">重建历史缓存</button>
         </div>
-        <div v-if="snapshot" class="filters">
-          <span>{{ stamp(snapshot.start) }} 至 {{ stamp(snapshot.now) }}</span>
+        <div v-if="snapshot?.records != null" class="filters">
+          <span>{{ stamp(snapshot.start ?? null) }} 至 {{ stamp(snapshot.now) }}</span>
           <span>{{ snapshot.records.toLocaleString() }} 条用量记录</span>
-          <span>全量同步 {{ stamp(snapshot.fullScan) }}</span>
+          <span>全量同步 {{ stamp(snapshot.fullScan ?? null) }}</span>
         </div>
         <small v-else>同步后显示历史覆盖范围和记录数</small>
         <div class="foot">筛选变更后自动重算。重建会重新扫描 CPR 留存的全部历史请求。</div>
       </section>
     </template>
+    <div v-else-if="!snapshot" class="empty" role="status">
+      {{ busy || (running || (!syncError && (!initialized || defaults.interval))
+        ? '正在准备完整预测数据'
+        : '暂无完整快照，请同步数据') }}
+    </div>
     <template v-else>
       <section class="metrics">
         <article>
@@ -458,7 +445,6 @@ onUnmounted(() => {
               <tr v-for="a in selected" :key="a.id">
                 <td>
                   {{ a.name }}<small>{{ a.groups.map((g) => g.name).join('、') || '未分组' }}</small>
-                  <small v-if="a.error || a.cacheError" class="risk">{{ a.error || a.cacheError }}</small>
                 </td>
                 <td>
                   {{ a.planType || '未知'

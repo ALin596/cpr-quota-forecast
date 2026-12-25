@@ -60,7 +60,8 @@ struct Settings {
     model: String,
     days: u16,
     interval: u16,
-    auto: bool,
+    #[serde(default, skip_serializing, rename = "auto")]
+    _legacy_auto: bool,
 }
 #[derive(Deserialize)]
 struct Update {
@@ -72,7 +73,7 @@ pub async fn configure(host: &HostClient, payload: &[u8]) -> Result<Value, Plugi
     let Update { settings, version } =
         serde_json::from_slice(payload).map_err(|_| invalid("配置格式错误"))?;
     if !matches!(settings.status.as_str(), "" | "enabled" | "disabled")
-        || !matches!(settings.interval, 0 | 1 | 5 | 15 | 30 | 60)
+        || !matches!(settings.interval, 0 | 1 | 5 | 10 | 15 | 30 | 60)
         || settings.days > 3650
     {
         return Err(invalid("请检查状态、同步间隔和历史天数"));
@@ -126,15 +127,8 @@ struct Response {
     data: Page,
 }
 
-#[derive(Serialize)]
-pub struct Directory {
-    pub accounts: Vec<Account>,
-    settings: Value,
-    version: Option<u64>,
-}
-
 // 只向页面投影筛选所需字段，管理接口内的备注和连接信息不进入缓存。
-pub async fn accounts(host: &HostClient) -> Result<Directory, PluginFault> {
+pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
     let mut accounts = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for page in 1.. {
@@ -171,12 +165,7 @@ pub async fn accounts(host: &HostClient) -> Result<Directory, PluginFault> {
             break;
         }
     }
-    let (settings, version) = read(host, "settings").await?;
-    Ok(Directory {
-        accounts,
-        settings,
-        version,
-    })
+    Ok(accounts)
 }
 
 #[test]

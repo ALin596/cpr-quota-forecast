@@ -23,7 +23,6 @@ pub struct Cache {
     records: HashMap<String, Vec<Record>>,
     next_start: i64,
     full_scan: i64,
-    as_of: i64,
     pub plans: HashMap<String, Option<String>>,
     summaries: HashMap<String, Arc<History>>,
 }
@@ -148,19 +147,17 @@ impl Cache {
         }
         self.summaries.retain(|id, _| self.records.contains_key(id));
         self.next_start = next;
-        self.as_of = now;
-        let mut hours = HashMap::new();
+
         for id in self.records.keys() {
             if changed.contains(id) || !self.summaries.contains_key(id) {
                 self.summaries
                     .insert(id.clone(), Arc::new(self.aggregate(id)));
             }
-            hours.insert(id, self.summaries[id].hours_json());
         }
         let records = self.records.values().map(Vec::len).sum::<usize>();
         let first = self.records.values().flatten().map(|r| r.completed).min();
         Ok(json!({
-            "now":now, "hours":hours, "fullScan":self.full_scan,
+            "now":now, "fullScan":self.full_scan,
             "records":records, "start":first
         }))
     }
@@ -169,11 +166,8 @@ impl Cache {
         self.summaries.remove(id);
     }
 
-    pub fn account(&self, id: &str) -> (i64, Arc<History>) {
-        (
-            self.as_of,
-            self.summaries.get(id).cloned().unwrap_or_default(),
-        )
+    pub fn account(&self, id: &str) -> Arc<History> {
+        self.summaries.get(id).cloned().unwrap_or_default()
     }
 
     fn aggregate(&self, id: &str) -> History {
@@ -294,15 +288,10 @@ impl History {
                     } else {
                         let mut cache = self.observations.lock().await;
                         let series = cache.entry(w.key.clone()).or_default();
-                        match series
+                        series
                             .load(host, &quota.account_id, &w.key, start, now)
-                            .await
-                        {
-                            Ok(()) => {
-                                self.estimate(&series.readings, start, observed, used, &mut result)
-                            }
-                            Err(e) => report["error"] = json!(e.message),
-                        }
+                            .await?;
+                        self.estimate(&series.readings, start, observed, used, &mut result);
                     }
                 }
             }

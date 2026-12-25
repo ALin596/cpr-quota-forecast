@@ -59,8 +59,11 @@ fn fixture(method: &str, input: &[u8], now: i64) -> Value {
     }
 }
 
-#[tokio::test]
-async fn management_reads_history_without_upstream_refresh() {
+async fn start() -> (
+    tokio::io::DuplexStream,
+    tokio::task::JoinHandle<()>,
+    ResolvedCallBudgets,
+) {
     let (mut host, io) = tokio::io::duplex(65536);
     let task = tokio::spawn(async move {
         let (r, w) = tokio::io::split(io);
@@ -87,30 +90,56 @@ async fn management_reads_history_without_upstream_refresh() {
         panic!("握手失败")
     };
     let budgets = ResolvedCallBudgets::resolve(&call_budgets).unwrap();
+    (host, task, budgets)
+}
+
+#[tokio::test]
+async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
+    let (mut host, mut task, mut budgets) = start().await;
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
-    let mut saved = Value::Null;
+    let mut saved = std::collections::HashMap::<String, Value>::new();
+    let mut scans = 0;
+    let mut body_sent = false;
+    let mut published = Value::Null;
     for (id, path, body) in [
-        (1, "api/sync", json!({})),
-        (3, "api/quota", json!({"account_id":"a"})),
-        (5, "api/preview", json!({"account_id":"a"})),
+        (1, "maintenance", json!({})),
+        (3, "api/snapshot", json!({})),
+        (5, "maintenance", json!({})),
         (
             7,
             "api/settings",
-            json!({"settings":{"groups":["g"],"ids":[],"plans":[],"status":"enabled","model":"","days":14,"interval":5,"auto":true},"version":null}),
+            json!({"settings":{"groups":["g"],"ids":[],"plans":[],"status":"enabled","model":"","days":14,"interval":0,"auto":true},"version":null}),
         ),
-        (9, "api/quota", json!({"account_id":"empty"})),
+        (9, "api/sync", json!({})),
+        (11, "api/snapshot", json!({})),
+        (13, "api/rebuild", json!({})),
+        (15, "maintenance", json!({})),
+        (17, "api/snapshot", json!({})),
+        (19, "api/sync", json!({})),
+        (21, "maintenance", json!({})),
+        (23, "api/snapshot", json!({})),
     ] {
+        // 手动模式下重启仅恢复已持久化的版本，不扫描用量。
+        if matches!(id, 15 | 21) {
+            task.abort();
+            (host, task, budgets) = start().await;
+        }
+        let stage = if path == "maintenance" {
+            Stage::Maintenance
+        } else {
+            Stage::Management
+        };
         let context = CallContext {
             request: None,
             call_id: id,
             instance_id: "test".into(),
             generation: 1,
             incarnation: "local".into(),
-            stage: Stage::Management,
-            timeout_ms: budgets.budget(Stage::Management).as_millis() as u64,
+            stage,
+            timeout_ms: budgets.budget(stage).as_millis() as u64,
             resource_stream: false,
             resource_scope_id: "test".into(),
             request_id: None,
@@ -118,18 +147,30 @@ async fn management_reads_history_without_upstream_refresh() {
             account_id: None,
             credential_revision: None,
         };
-        let params =
-            json!({"method":"POST","path":path,"query":"","content_type":"application/json"});
+        let params = if path == "maintenance" {
+            json!({})
+        } else {
+            json!({"method":"POST","path":path,"query":"","content_type":"application/json"})
+        };
         write_frame(
             &mut host,
             &Frame {
                 message: Message::Call {
                     id,
-                    method: "management.handle".into(),
+                    method: if path == "maintenance" {
+                        "plugin.reconcile"
+                    } else {
+                        "management.handle"
+                    }
+                    .into(),
                     context,
                     params,
                 },
-                payload: serde_json::to_vec(&body).unwrap(),
+                payload: if path == "maintenance" {
+                    vec![]
+                } else {
+                    serde_json::to_vec(&body).unwrap()
+                },
             },
         )
         .await
@@ -142,20 +183,72 @@ async fn management_reads_history_without_upstream_refresh() {
             let reply = match frame.message {
                 Message::Suspend { .. } | Message::CallbackConsumed { .. } => continue,
                 Message::Resume { id, epoch } => Frame::control(Message::Resumed { id, epoch }),
-                Message::Callback { id, method, .. } if method == "host.state.get" => {
+                Message::Callback { id, method, .. } if method == "host.http.dispatch" => {
+                    body_sent = false;
                     Frame::control(Message::Result {
                         id,
-                        result: json!({"record":saved}),
+                        result: json!({"status":200,"headers":[],"version":"HTTP/1.1","body":{"kind":"handle","handle":"directory"},"session":false}),
                     })
+                }
+                Message::Callback { id, method, .. } if method == "host.http.body_read" => {
+                    let eof = body_sent;
+                    body_sent = true;
+                    Frame {
+                        message: Message::Result {
+                            id,
+                            result: json!({"eof":eof}),
+                        },
+                        payload: if eof {
+                            vec![]
+                        } else {
+                            let name = if scans == 3 {
+                                "新账号名称"
+                            } else {
+                                "账号"
+                            };
+                            serde_json::to_vec(&json!({
+                                "code": 200, "data": {"items": [
+                                    {"id":"a","name":name,"enabled":true,"groups":[]},
+                                    {"id":"empty","enabled":true,"groups":[]}
+                                ]}
+                            }))
+                            .unwrap()
+                        },
+                    }
                 }
                 Message::Callback {
                     id, method, params, ..
+                } if method == "host.state.get" => Frame::control(Message::Result {
+                    id,
+                    result: json!({"record":saved.get(params["key"].as_str().unwrap())}),
+                }),
+                Message::Callback {
+                    id, method, params, ..
                 } if method == "host.state.put" => {
-                    saved = json!({"value":params["value"],"version":1,"schema_version":1});
-                    Frame::control(Message::Result {
-                        id,
-                        result: json!({"version":1}),
-                    })
+                    let key = params["key"].as_str().unwrap();
+                    let previous = saved
+                        .get(key)
+                        .map(|record| record["version"].as_u64().unwrap());
+                    assert_eq!(params["expected_version"], json!(previous));
+                    // 分片已保存，切换索引时模拟宿主写入失败。
+                    if scans == 4 && key == "snapshot" {
+                        Frame::control(Message::Result {
+                            id,
+                            result: json!({}),
+                        })
+                    } else {
+                        let version = previous.unwrap_or(0) + 1;
+                        saved.insert(
+                            key.to_owned(),
+                            json!({
+                                "value":params["value"],"version":version,"schema_version":1
+                            }),
+                        );
+                        Frame::control(Message::Result {
+                            id,
+                            result: json!({"version":version}),
+                        })
+                    }
                 }
                 Message::Callback { id, method, .. } if method == "host.log" => {
                     Frame::control(Message::Result {
@@ -163,34 +256,80 @@ async fn management_reads_history_without_upstream_refresh() {
                         result: json!({"recorded":true}),
                     })
                 }
-                Message::Callback { id, method, .. } => Frame {
-                    message: Message::Result {
-                        id,
-                        result: json!({}),
-                    },
-                    payload: serde_json::to_vec(&fixture(&method, &frame.payload, now)).unwrap(),
-                },
+                Message::Callback { id, method, .. } => {
+                    if method == "host.usage.records.scan" {
+                        scans += 1;
+                    }
+                    let mut value = fixture(&method, &frame.payload, now);
+                    // 第二轮让一个账号返回无效数据，验证整个已发布版本不变。
+                    if scans == 2
+                        && method == "host.data.quota.details"
+                        && value["account_id"] == "empty"
+                    {
+                        value = Value::Null;
+                    }
+                    Frame {
+                        message: Message::Result {
+                            id,
+                            result: json!({}),
+                        },
+                        payload: serde_json::to_vec(&value).unwrap(),
+                    }
+                }
                 Message::Result { result, .. } => {
+                    if path == "maintenance" {
+                        assert_eq!(
+                            scans,
+                            match id {
+                                15 => 3,
+                                21 => 4,
+                                _ => 1,
+                            }
+                        );
+                        break;
+                    }
                     let data: Value = serde_json::from_slice(&frame.payload).unwrap();
+                    if id == 9 {
+                        assert_ne!(result["status"], 200);
+                        break;
+                    }
                     assert_eq!(result["status"], 200, "{data}");
-                    if id == 1 {
-                        assert_eq!(data["hours"]["a"][0][2], 400);
-                    } else if id == 5 {
-                        assert_eq!(data["hours"][0][2], 400);
-                        assert_eq!(data["hours"][0][3], 0.25);
-                        assert_eq!(data["short"]["capacityUsd"], 1.25);
-                        assert_eq!(data["short"]["sampleCost"], json!({"total":1,"missing":0}));
-                    } else if id == 9 {
-                        assert_eq!(data["short"]["remainingUsd"], 0.0);
-                        assert!(data["short"]["capacityUsd"].is_null());
-                    } else if id == 7 {
-                        assert_eq!(data["version"], 1);
-                        assert_eq!(saved["value"]["days"], 14);
-                    } else {
-                        assert_eq!(data["short"]["remainingUsd"], 0.9375);
-                        assert_eq!(data["week"]["remainingUsd"], 3.75);
-                        assert_eq!(data["week"]["capacityUsd"], 5.0);
-                        assert!(data["hours"].is_null());
+                    match id {
+                        3 => {
+                            published = data["snapshot"].clone();
+                            let row = &published["accounts"][0];
+                            assert_eq!(row["hours"][0][2], 400);
+                            assert_eq!(row["hours"][0][3], 0.25);
+                            assert_eq!(row["short"]["capacityUsd"], 1.25);
+                            assert_eq!(row["short"]["sampleCost"], json!({"total":1,"missing":0}));
+                            assert_eq!(row["short"]["remainingUsd"], 0.9375);
+                            assert_eq!(row["week"]["remainingUsd"], 3.75);
+                            assert_eq!(row["week"]["capacityUsd"], 5.0);
+                            assert_eq!(published["accounts"][1]["short"]["remainingUsd"], 0.0);
+                            assert!(published["accounts"][1]["short"]["capacityUsd"].is_null());
+                        }
+                        7 => {
+                            assert_eq!(data["version"], 1);
+                            assert_eq!(saved["settings"]["value"]["days"], 14);
+                        }
+                        11 => {
+                            assert_eq!(data["snapshot"], published);
+                            assert!(data["error"].is_string());
+                        }
+                        13 => {
+                            assert_eq!(scans, 3);
+                            assert!(data["error"].is_null());
+                            published = data["snapshot"].clone();
+                        }
+                        19 => {
+                            assert!(data["warning"].is_string());
+                            assert_eq!(data["snapshot"]["accounts"][0]["name"], "新账号名称");
+                        }
+                        17 | 23 => {
+                            assert_eq!(data["snapshot"], published);
+                            assert_eq!(data["settings"]["interval"], 0);
+                        }
+                        _ => unreachable!(),
                     }
                     break;
                 }
