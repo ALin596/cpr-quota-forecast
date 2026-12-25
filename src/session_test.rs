@@ -170,14 +170,14 @@ async fn management_reads_history_without_upstream_refresh() {
                     } else if id == 5 {
                         assert_eq!(data["hours"][0][2], 400);
                         assert_eq!(data["hours"][0][3], 0.25);
-                        assert_eq!(data["short"]["usdCapacity"], 1.25);
+                        assert_eq!(data["short"]["capacityUsd"], 1.25);
                     } else if id == 7 {
                         assert_eq!(data["version"], 1);
                         assert_eq!(saved["value"]["days"], 14);
                     } else {
-                        assert_eq!(data["short"]["capacity"], 2000.0);
-                        assert_eq!(data["week"]["capacity"], 8000.0);
-                        assert_eq!(data["week"]["usdCapacity"], 5.0);
+                        assert_eq!(data["short"]["remainingUsd"], 0.9375);
+                        assert_eq!(data["week"]["remainingUsd"], 3.75);
+                        assert_eq!(data["week"]["capacityUsd"], 5.0);
                         assert!(data["hours"].is_null());
                     }
                     break;

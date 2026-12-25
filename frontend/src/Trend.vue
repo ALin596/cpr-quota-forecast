@@ -5,7 +5,7 @@ import { LineChart, BarChart } from 'echarts/charts'
 import { GridComponent, TooltipComponent, LegendComponent } from 'echarts/components'
 import { CanvasRenderer } from 'echarts/renderers'
 import type { Point } from './forecast'
-import { stamp, compact } from './format'
+import { stamp, money } from './format'
 
 use([LineChart, BarChart, GridComponent, TooltipComponent, LegendComponent, CanvasRenderer])
 const props = defineProps<{
@@ -19,15 +19,15 @@ const root = ref<HTMLElement>()
 let chart: ECharts
 let observer: ResizeObserver
 
-/** 按独立的短期、周容量分母绘制剩余曲线，缺口和需求使用同一 Token 轴 */
+/** 按独立的短期、周容量分母绘制剩余曲线，缺口和需求使用同一美元轴 */
 function draw() {
   const { points, dark, percent } = props
   const text = dark ? '#aab9cc' : '#63738a'
   const line = dark ? '#344155' : '#e7edf4'
   const primary = dark ? '#65a9ff' : '#2563eb'
   const green = dark ? '#45d3ae' : '#0c9c80'
-  const value = (n: number, base: number) => (percent ? (n * 100) / base : n)
-  const label = (n: number) => (percent ? +n.toFixed(1) + '%' : compact(n))
+  const value = (n: number, base: number) => (percent && base ? (n * 100) / base : n)
+  const label = (n: number) => (percent ? +n.toFixed(1) + '%' : money(n))
   chart.setOption(
     {
       animation: false,
@@ -43,8 +43,8 @@ function draw() {
             stamp(p.time) + '  上海',
             '可用  ' + label(value(p.available, props.capacity)),
             ...(props.weeklyCapacity ? ['周剩余  ' + label(value(p.weekly, props.weeklyCapacity))] : []),
-            '本小时需求  ' + compact(p.demand),
-            '缺口  ' + compact(p.gap),
+            '本小时需求  ' + money(p.demand),
+            '缺口  ' + money(p.gap),
             '窗口重置  ' + p.resets + ' 次',
           ].join('\n')
         },
@@ -69,7 +69,7 @@ function draw() {
           axisLabel: { formatter: label, color: text },
           splitLine: { lineStyle: { color: line, type: 'dashed' } },
         },
-        { type: 'value', axisLabel: { formatter: compact, color: text }, splitLine: { show: false } },
+        { type: 'value', axisLabel: { formatter: money, color: text }, splitLine: { show: false } },
       ],
       series: [
         {

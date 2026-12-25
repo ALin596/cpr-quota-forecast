@@ -9,8 +9,8 @@ import {
   ChartNoAxesCombined,
   TriangleAlert,
 } from 'lucide-vue-next'
-import { remainingTokens, tokenWindow, forecast, type Account, type WindowData } from './forecast'
-import { stamp, compact } from './format'
+import { forecast, type Account, type WindowData } from './forecast'
+import { stamp, compact, money } from './format'
 import {
   directory,
   readQuota,
@@ -96,7 +96,7 @@ watch([selected, tab], () => {
   confirmation.value = []
 })
 const gap = computed(() => points.value.reduce((s, p) => s + p.gap, 0))
-const firstGap = computed(() => points.value.find((p) => p.gap >= 0.5))
+const firstGap = computed(() => points.value.find((p) => p.gap > 0))
 const lowest = computed(() =>
   points.value.length ? points.value.reduce((a, b) => (a.available <= b.available ? a : b)) : null,
 )
@@ -104,9 +104,12 @@ const failed = computed(() => accounts.value.filter((a) => a.error).length)
 const expired = (a: Account) => [a.short, a.week].some((w) => w?.reset && w.reset <= now.value)
 const expiredList = computed(() => selected.value.filter(expired))
 const remaining = (w: WindowData | null) => (w?.used == null ? null : Math.max(0, 100 - w.used))
-const windows = (a: Account) => [tokenWindow(a.short, result.value.rate), tokenWindow(a.week, result.value.rate)]
-const units = (n: number, base: number) =>
-  !base ? '—' : percent.value ? ((n * 100) / base).toFixed(1) + '%' : compact(n)
+const windows = (a: Account) => [a.short, a.week]
+const units = (n: number, base: number, known: boolean) => {
+  if (!known) return '—'
+  if (!percent.value) return money(n)
+  return base ? ((n * 100) / base).toFixed(1) + '%' : '—'
+}
 const theme = () => {
   dark.value = window.codexProxyPlugin?.theme === 'dark'
 }
@@ -191,8 +194,7 @@ function showWindow(a: Account, index: number) {
   }
   if (!w.reset || w.used === null) return '观测不完整'
   if (w.reset <= now.value) return '观测已过期'
-  if (!w.capacity) return result.value.rate === null ? '有效样本不足' : '费用样本不足'
-  return compact(remainingTokens(w, now.value))
+  return w.remainingUsd === null ? '费用或进度不足' : money(w.remainingUsd)
 }
 
 /** 按确认时的账号清单串行访问上游，每个账号只尝试一次，离开页面后停止发起新查询 */
@@ -286,7 +288,7 @@ onUnmounted(() => {
       </div>
       <div class="filters demand">
         <span>全部账号历史用量</span>
-        <select v-model="settings.model" aria-label="需求与额度折算模型">
+        <select v-model="settings.model" aria-label="需求模型">
           <option value="">全部模型</option>
           <option v-for="m in models" :key="m">{{ m }}</option>
           <option v-if="settings.model && !models.includes(settings.model)" :value="settings.model">
@@ -345,22 +347,22 @@ onUnmounted(() => {
       <section class="metrics">
         <article>
           <div><Activity :size="17" />当前可用</div>
-          <strong>{{ units(result.current, result.capacity) }}</strong
-          ><small>{{ result.rate === null ? '原始 Token' : '按费用折算' }} · 可估算 {{ result.count }} / {{ selected.length }} 个账号</small>
+          <strong>{{ units(result.current, result.capacity, result.count > 0) }}</strong
+          ><small>可估算 {{ result.count }} / {{ selected.length }} 个账号</small>
         </article>
         <article>
           <div><CalendarDays :size="17" />周剩余额度</div>
-          <strong>{{ units(result.weekly, result.weeklyCapacity) }}</strong
-          ><small>{{ expiredList.length }} 个账号观测已过期</small>
+          <strong>{{ units(result.weekly, result.weeklyCapacity, result.weekCount > 0) }}</strong
+          ><small>周额度可估算 {{ result.weekCount }} / {{ selected.length }} 个账号</small>
         </article>
         <article>
           <div><ChartNoAxesCombined :size="17" />7 天预计需求</div>
-          <strong>{{ compact(result.demand) }}</strong
-          ><small>日均 {{ result.demand === null ? '—' : compact(result.demand / 7) }} Token</small>
+          <strong>{{ money(result.demand) }}</strong
+          ><small>日均 {{ money(result.demand === null ? null : result.demand / 7) }}</small>
         </article>
         <article>
           <div><TriangleAlert :size="17" />预计缺口</div>
-          <strong :class="{ risk: gap >= 0.5 }">{{ points.length ? compact(gap) : '—' }}</strong
+          <strong :class="{ risk: gap > 0 }">{{ points.length ? money(gap) : '—' }}</strong
           ><small>{{
             firstGap
               ? '首次缺口时段截至 ' + stamp(firstGap.time)
@@ -374,7 +376,7 @@ onUnmounted(() => {
         <div class="heading">
           <h2>未来 7 天额度走势</h2>
           <div class="switch">
-            <button :aria-pressed="!percent" @click="percent = false">Token</button
+            <button :aria-pressed="!percent" @click="percent = false">金额 USD</button
             ><button :aria-pressed="percent" @click="percent = true">剩余比例</button>
           </div>
         </div>
@@ -384,7 +386,7 @@ onUnmounted(() => {
           :dark="dark"
           :percent="percent"
           :capacity="result.capacity"
-          :weekly-capacity="result.weeklyCapacity"
+          :weekly-capacity="result.simulatedWeeklyCapacity"
         />
         <div v-else class="empty">
           {{
@@ -395,19 +397,17 @@ onUnmounted(() => {
                 ? '当前筛选范围内没有 OpenAI 账号'
                 : !result.count
                   ? '暂无可估算账号，请在账号额度中查看原因'
-                  : '历史小时样本不足，请扩大历史范围或等待更多记录')
+                  : '历史费用样本不足，请扩大历史范围或等待更多记录')
           }}
         </div>
         <div class="foot">
           <span v-if="lowest"
-            >小时末最低可用 <b>{{ compact(lowest.available) }} Token</b> · {{ stamp(lowest.time) }}</span
+            >小时末最低可用 <b>{{ money(lowest.available) }}</b> · {{ stamp(lowest.time) }}</span
           ><span
             >近 7 天需求回测 WAPE {{ result.wape === null ? '样本不足' : result.wape.toFixed(1) + '%' }}</span
-          ><span v-if="result.comparison">
-            容量回测 WAPE（{{ result.comparison.tested }} 个窗口）· 费用 {{ result.comparison.cost.toFixed(1) }}%
-            · 原始 Token {{ result.comparison.tokens.toFixed(1) }}%
-          </span>
-          <span v-else>容量回测样本不足</span>
+          ><span>今日已记录 {{ compact(result.todayTokens) }} Token</span>
+          <span v-if="result.missingHours" class="risk">已跳过 {{ result.missingHours }} 个费用缺失小时</span>
+          <span v-if="result.weekCount && result.weeklyCapacity !== result.simulatedWeeklyCapacity">走势仅含可模拟账号</span>
           <span>后续重置按固定周期推算</span>
         </div>
       </section>
@@ -438,8 +438,8 @@ onUnmounted(() => {
               <tr>
                 <th>账号 / 分组</th>
                 <th>套餐 / 状态</th>
-                <th>5 小时剩余 Token</th>
-                <th>周剩余 Token</th>
+                <th>5 小时剩余 USD</th>
+                <th>周剩余 USD</th>
                 <th>5 小时剩余 / 重置</th>
                 <th>周剩余 / 重置</th>
                 <th>观测时间</th>
@@ -457,12 +457,11 @@ onUnmounted(() => {
                   }}<small :class="{ enabled: a.enabled }">{{ a.enabled ? '已启用' : '已停用' }}</small>
                 </td>
                 <!-- 同一账号的两个窗口独立显示，过期或缺失的窗口仅影响对应列与合计资格。 -->
-                <td v-for="(w, index) in windows(a)" :key="'tokens' + index">
+                <td v-for="(w, index) in windows(a)" :key="'usd' + index">
                   <b>{{ showWindow(a, index) }}</b>
-                  <small v-if="w?.samples"
-                    >{{ w.samples }} 段样本 ·
-                    {{ w.samples >= 6 ? '较高' : w.samples >= 3 ? '中等' : '偏低' }}可信度</small
-                  >
+                  <small v-if="w?.usedUsd != null">本期已记 {{ money(w.usedUsd) }}</small>
+                  <small v-if="w?.incompleteCost" class="risk">费用记录不完整</small>
+                  <small v-if="w?.lowSample">样本偏少</small>
                 </td>
                 <td v-for="(w, index) in windows(a)" :key="'reset' + index">
                   <div v-if="remaining(w) !== null" class="bar">
@@ -477,7 +476,7 @@ onUnmounted(() => {
           </table>
           <div v-if="!selected.length" class="empty">当前范围内没有账号</div>
         </div>
-        <div class="foot">双窗口按较小余额计入供给，单窗口按实际余额计入。可信度按有效样本段数分级。</div>
+        <div class="foot">双窗口按较小余额计入供给，单窗口按实际余额计入。金额按 CPR 记录的美元费用估算，样本偏少或费用缺失时误差可能较大。</div>
       </section>
     </template>
   </main>
