@@ -3,14 +3,21 @@
   "name": "quota-forecast",
   "displayName": "额度预测",
   "publisher": "alin",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "license": "UNLICENSED",
   "description": "按上海时间预测账号池未来七天的可用额度和需求缺口",
-  "engines": { "codex-proxy-rs": ">=3.69.0, <4.0.0" },
+  "engines": { "codex-proxy-rs": ">=3.68.0, <4.0.0" },
   "main": "bin/plugin",
   "runtime": "trustedProcess",
   "contributes": { "management": { "version": 2 } },
   "configurationSchema": { "type": "object", "properties": {}, "additionalProperties": false },
+  "state": [
+    {
+      "namespace": "forecast", "schemaVersion": 1, "schema": { "type": "object" },
+      "maximumRecords": 1000, "maximumBytes": 16777216, "maximumValueBytes": 262144,
+      "migratesFrom": []
+    }
+  ],
   "resources": {
     "web/index.html": "text/html",
     "web/app.js": "text/javascript",

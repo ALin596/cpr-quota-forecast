@@ -42,7 +42,7 @@ function draw() {
           return [
             stamp(p.time) + '  上海',
             '可用  ' + label(value(p.available, props.capacity)),
-            '周剩余  ' + label(value(p.weekly, props.weeklyCapacity)),
+            ...(props.weeklyCapacity ? ['周剩余  ' + label(value(p.weekly, props.weeklyCapacity))] : []),
             '本小时需求  ' + compact(p.demand),
             '缺口  ' + compact(p.gap),
             '窗口重置  ' + p.resets + ' 次',
@@ -91,7 +91,7 @@ function draw() {
           type: 'line',
           showSymbol: false,
           itemStyle: { color: green },
-          data: points.map((p) => value(p.weekly, props.weeklyCapacity)),
+          data: props.weeklyCapacity ? points.map((p) => value(p.weekly, props.weeklyCapacity)) : [],
         },
         {
           name: '小时需求',

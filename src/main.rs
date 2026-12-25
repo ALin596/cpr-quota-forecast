@@ -1,4 +1,5 @@
 mod history;
+mod host;
 mod management;
 #[cfg(test)]
 mod session_test;

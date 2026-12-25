@@ -9,12 +9,6 @@ use std::time::Duration;
 
 fn fixture(method: &str, input: &[u8], now: i64) -> Value {
     match method {
-        "host.data.accounts.list" => {
-            json!({"schema_version":1,"accounts":[{
-                "account_id":"a", "name":"测试", "provider_id":"openai",
-                "group_ids":["g"], "enabled":true, "updated_at_ms":now
-            }]})
-        }
         "host.usage.records.scan" => {
             json!({"batch":{"observation":{"generated_at_ms":now},"complete":true,"items":[{
                 "kind":"record", "value":{
@@ -90,9 +84,16 @@ async fn management_reads_history_without_upstream_refresh() {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
         .as_millis() as i64;
+    let mut saved = Value::Null;
     for (id, path, body) in [
         (1, "api/sync", json!({})),
         (3, "api/quota", json!({"account_id":"a"})),
+        (5, "api/preview", json!({"account_id":"a"})),
+        (
+            7,
+            "api/settings",
+            json!({"settings":{"groups":["g"],"ids":[],"plans":[],"status":"enabled","model":"","days":14,"interval":5,"auto":true},"version":null}),
+        ),
     ] {
         let context = CallContext {
             request: None,
@@ -133,6 +134,21 @@ async fn management_reads_history_without_upstream_refresh() {
             let reply = match frame.message {
                 Message::Suspend { .. } | Message::CallbackConsumed { .. } => continue,
                 Message::Resume { id, epoch } => Frame::control(Message::Resumed { id, epoch }),
+                Message::Callback { id, method, .. } if method == "host.state.get" => {
+                    Frame::control(Message::Result {
+                        id,
+                        result: json!({"record":saved}),
+                    })
+                }
+                Message::Callback {
+                    id, method, params, ..
+                } if method == "host.state.put" => {
+                    saved = json!({"value":params["value"],"version":1,"schema_version":1});
+                    Frame::control(Message::Result {
+                        id,
+                        result: json!({"version":1}),
+                    })
+                }
                 Message::Callback { id, method, .. } if method == "host.log" => {
                     Frame::control(Message::Result {
                         id,
@@ -150,11 +166,16 @@ async fn management_reads_history_without_upstream_refresh() {
                     let data: Value = serde_json::from_slice(&frame.payload).unwrap();
                     assert_eq!(result["status"], 200, "{data}");
                     if id == 1 {
-                        assert_eq!(data["accounts"][0]["groups"][0], "g");
+                        assert_eq!(data["hours"]["a"][0][2], 400);
+                    } else if id == 5 {
+                        assert_eq!(data["hours"][0][2], 400);
+                    } else if id == 7 {
+                        assert_eq!(data["version"], 1);
+                        assert_eq!(saved["value"]["days"], 14);
                     } else {
                         assert_eq!(data["short"]["capacity"], 2000.0);
                         assert_eq!(data["week"]["capacity"], 8000.0);
-                        assert_eq!(data["hours"][0][2], 400);
+                        assert!(data["hours"].is_null());
                     }
                     break;
                 }

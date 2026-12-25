@@ -18,12 +18,14 @@ type AccountSeries = Arc<Mutex<HashMap<String, Series>>>;
 #[derive(Default)]
 pub struct Cache {
     records: HashMap<String, Vec<Record>>,
-    observations: HashMap<String, AccountSeries>,
     next_start: i64,
     full_scan: i64,
     as_of: i64,
+    pub plans: HashMap<String, Option<String>>,
+    summaries: HashMap<String, Arc<History>>,
 }
 
+#[derive(PartialEq)]
 struct Record {
     started: i64,
     completed: i64,
@@ -32,9 +34,14 @@ struct Record {
 }
 
 impl Cache {
-    pub async fn sync(&mut self, host: &HostClient, now: i64) -> Result<(), PluginFault> {
+    pub async fn sync(
+        &mut self,
+        host: &HostClient,
+        now: i64,
+        rebuild: bool,
+    ) -> Result<Value, PluginFault> {
         // 每天全量重建一次以跟随宿主清理和历史修订。平时覆盖最近一小时及在途请求所在区间。
-        let full = now - self.full_scan >= DAY;
+        let full = rebuild || now - self.full_scan >= DAY;
         let start = if full { 0 } else { self.next_start };
         let mut reader = host
             .scan_usage_records(ScanUsageRecords {
@@ -42,7 +49,7 @@ impl Cache {
                     records: UsageRecordFilter {
                         start_ms: start,
                         end_ms: now,
-                        provider: None,
+                        provider: Some("openai".into()),
                         model: None,
                         account_ref: None,
                         client_key_ref: None,
@@ -83,27 +90,65 @@ impl Cache {
             }
         }
         // 全部批次成功后一次替换，取消或读失败时保留上次完整结果。
+        let mut changed = std::collections::HashSet::new();
         if full {
             self.records = fresh;
-            self.observations.clear();
+            self.summaries.clear();
             self.full_scan = now;
         } else {
-            for rows in self.records.values_mut() {
+            for (id, rows) in &mut self.records {
+                let incoming = fresh.remove(id).unwrap_or_default();
+                // 覆盖区间内的请求可能刚刚完成或被修订，只有实际差异才使该账号汇总失效。
+                if rows
+                    .iter()
+                    .filter(|r| r.started >= start)
+                    .eq(incoming.iter())
+                {
+                    continue;
+                }
                 rows.retain(|r| r.started < start);
+                rows.extend(incoming);
+                changed.insert(id.clone());
             }
-            for (id, rows) in fresh {
-                self.records.entry(id).or_default().extend(rows);
-            }
+            self.records.extend(fresh);
         }
+        self.summaries.retain(|id, _| self.records.contains_key(id));
         self.next_start = next;
         self.as_of = now;
-        Ok(())
+        let mut hours = HashMap::new();
+        for id in self.records.keys() {
+            if changed.contains(id) || !self.summaries.contains_key(id) {
+                self.summaries
+                    .insert(id.clone(), Arc::new(self.aggregate(id)));
+            }
+            hours.insert(id, self.summaries[id].hours_json());
+        }
+        let records = self.records.values().map(Vec::len).sum::<usize>();
+        let first = self.records.values().flatten().map(|r| r.completed).min();
+        Ok(json!({
+            "now":now, "hours":hours, "fullScan":self.full_scan,
+            "records":records, "start":first
+        }))
     }
 
-    pub fn account(&mut self, id: &str) -> History {
+    pub fn invalidate(&mut self, id: &str) {
+        self.summaries.remove(id);
+    }
+
+    pub fn account(&self, id: &str) -> (i64, Arc<History>) {
+        (
+            self.as_of,
+            self.summaries.get(id).cloned().unwrap_or_default(),
+        )
+    }
+
+    fn aggregate(&self, id: &str) -> History {
         let mut history = History {
-            now: self.as_of,
-            observations: self.observations.entry(id.to_owned()).or_default().clone(),
+            observations: self
+                .summaries
+                .get(id)
+                .map(|h| h.observations.clone())
+                .unwrap_or_default(),
             ..History::default()
         };
         if let Some(rows) = self.records.get(id) {
@@ -130,25 +175,28 @@ struct Series {
 
 #[derive(Default)]
 pub struct History {
-    now: i64,
     observations: AccountSeries,
     hours: BTreeMap<(i64, String), Option<u64>>,
     events: Vec<(i64, Option<u64>)>,
 }
 
 impl History {
+    fn hours_json(&self) -> Value {
+        Value::Array(
+            self.hours
+                .iter()
+                .map(|((hour, model), tokens)| json!([hour, model, tokens]))
+                .collect(),
+        )
+    }
+
     pub async fn report(
         &self,
         host: &HostClient,
         quota: QuotaDetails,
+        now: i64,
     ) -> Result<Value, PluginFault> {
-        let hours: Vec<_> = self
-            .hours
-            .iter()
-            .map(|((time, model), tokens)| (time, model, tokens))
-            .collect();
-        let mut report =
-            json!({"observed":quota.observed_at_ms,"hours":hours,"short":null,"week":null});
+        let mut report = json!({"observed":quota.observed_at_ms,"hours":self.hours_json(),"short":null,"week":null,"asOf":now});
         for w in quota.windows {
             // OpenAI 的通用窗口由 codex 标识，专属模型桶不能再加到账号总量中。
             if !w
@@ -163,14 +211,20 @@ impl History {
                 Some(604800) => "week",
                 _ => continue,
             };
-            let (capacity, count) = self.capacity(host, &quota.account_id, &w).await?;
+            let (capacity, count, confirmed) =
+                match self.capacity(host, &quota.account_id, &w, now).await {
+                    Ok(value) => value,
+                    Err(e) => {
+                        report["error"] = json!(e.message);
+                        (None, 0, false)
+                    }
+                };
             let used = if w.limit_reached {
                 Some(100.0)
             } else {
                 w.used_percent
             };
-            report[key] =
-                json!({"used":used,"reset":w.reset_at_ms,"capacity":capacity,"samples":count});
+            report[key] = json!({"used":used,"reset":w.reset_at_ms,"capacity":capacity,"samples":count,"confirmed":confirmed});
         }
         Ok(report)
     }
@@ -180,35 +234,55 @@ impl History {
         host: &HostClient,
         id: &str,
         w: &QuotaWindowDetails,
-    ) -> Result<(Option<f64>, usize), PluginFault> {
+        now: i64,
+    ) -> Result<(Option<f64>, usize, bool), PluginFault> {
         if self.events.is_empty() {
-            return Ok((None, 0));
+            return Ok((None, 0, false));
         }
         // 同一账号的重叠刷新串行合并，其他账号仍可并行。只在整页读取成功后提交缓存。
         let mut cache = self.observations.lock().await;
         let series = cache.entry(w.key.clone()).or_default();
-        if series.end >= self.now {
-            let end = series
-                .readings
-                .partition_point(|r| r.observed_at_ms < self.now);
-            return Ok(self.estimate(&series.readings[..end]));
+        if series.end >= now {
+            let end = series.readings.partition_point(|r| r.observed_at_ms < now);
+            return Ok(self.measured(&series.readings[..end]));
         }
-        let earliest = self.now - 28 * DAY;
+        let earliest = now - 28 * DAY;
+        // 没有新的完成记录时沿用样本，过期样本按滚动范围淘汰。
+        if series.end > 0
+            && self
+                .events
+                .last()
+                .is_some_and(|(time, _)| *time < series.end)
+        {
+            series.readings.retain(|s| s.observed_at_ms >= earliest);
+            return Ok(self.measured(&series.readings));
+        }
         let start = earliest.max(series.end - HOUR);
         let mut cursor = None;
         let mut samples = Vec::new();
+        let mut threshold = 64;
         loop {
             let page = host
                 .quota_history(QuotaHistoryQuery {
                     account_id: id.into(),
                     window_key: w.key.clone(),
                     start_ms: start,
-                    end_ms: self.now,
+                    end_ms: now,
                     cursor,
                 })
                 .await?;
             samples.extend(page.samples);
             cursor = page.next_cursor;
+            // 冷启动从最近观测向前取样，六段覆盖至少 30 个百分点，低用量账号继续回溯到 28 天。
+            if series.end == 0 && samples.len() >= threshold {
+                threshold *= 2;
+                samples.reverse();
+                let enough = self.estimate(&samples).1 >= 6;
+                samples.reverse();
+                if enough {
+                    break;
+                }
+            }
             if cursor.is_none() {
                 break;
             }
@@ -217,8 +291,13 @@ impl History {
             .readings
             .retain(|r| (earliest..start).contains(&r.observed_at_ms));
         series.readings.extend(samples.into_iter().rev());
-        series.end = self.now;
-        Ok(self.estimate(&series.readings))
+        series.end = now;
+        Ok(self.measured(&series.readings))
+    }
+
+    fn measured(&self, samples: &[QuotaHistorySample]) -> (Option<f64>, usize, bool) {
+        let (capacity, count) = self.estimate(samples);
+        (capacity, count, samples.len() >= 2)
     }
 
     fn estimate(&self, samples: &[QuotaHistorySample]) -> (Option<f64>, usize) {
@@ -233,8 +312,10 @@ impl History {
                 values.clear();
             }
             if current.plan_type != prev.plan_type
-                || current.reset_at_ms.is_none()
-                || current.reset_at_ms != prev.reset_at_ms
+                // 允许同一周期内的秒级取整偏差，但不能跨过初始重置点。
+                || !base.reset_at_ms.zip(current.reset_at_ms).is_some_and(|(a, b)| {
+                    a.abs_diff(b) <= 60_000 && current.observed_at_ms < a.min(b)
+                })
                 || current.used_percent < prev.used_percent
             {
                 base = current;
@@ -279,6 +360,19 @@ mod tests {
         }
     }
     #[test]
+    fn weekly_samples_allow_rounding_but_never_cross_reset() {
+        let history = History {
+            events: vec![(2000, Some(300)), (100_100, Some(600))],
+            ..History::default()
+        };
+        let samples = [
+            sample(1000, 0., 100_000),
+            sample(2000, 10., 101_000),
+            sample(100_100, 20., 100_000),
+        ];
+        assert_eq!(history.measured(&samples), (Some(3000.), 1, true));
+    }
+    #[test]
     fn capacity_uses_completed_tokens_and_separate_cycles() {
         let history = History {
             events: vec![(1, Some(900)), (2, Some(100)), (3, Some(200)), (5, None)],
@@ -288,8 +382,8 @@ mod tests {
             sample(1, 1., 10),
             sample(2, 3., 10),
             sample(3, 7., 10),
-            sample(4, 15., 20),
-            sample(5, 25., 20),
+            sample(4, 15., 100020),
+            sample(5, 25., 100020),
         ];
         assert_eq!(history.estimate(&samples), (Some(5000.), 1));
     }

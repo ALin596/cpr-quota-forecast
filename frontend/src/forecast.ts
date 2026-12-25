@@ -7,13 +7,18 @@ export interface WindowData {
   reset: number | null
   capacity: number | null
   samples: number
+  confirmed?: boolean
 }
 export interface Account {
   id: string
   name: string
-  groups: string[]
+  groups: { id: string; name: string }[]
+  planType: string | null
+  shortExpected?: boolean
+  weekExpected?: boolean
+  asOf?: number
+  cacheError?: string
   enabled: boolean
-  provider: string
   observed: number | null
   short: WindowData | null
   week: WindowData | null
@@ -28,8 +33,8 @@ interface Bucket {
   period: number
 }
 interface Wallet {
-  short: Bucket
-  week: Bucket
+  windows: Bucket[]
+  week: Bucket | null
   weight: number
 }
 export interface Point {
@@ -104,14 +109,26 @@ function bucket(window: WindowData | null, now: number, period: number): Bucket 
   }
 }
 
-/** @param account 账号快照 @param now 同步时间 @returns 先取同一账号两个窗口的较小值 */
-export function available(account: Account, now: number) {
-  const short = bucket(account.short, now, 5 * HOUR)
-  const week = bucket(account.week, now, WEEK)
-  return short && week ? Math.min(short.left, week.left) : null
+/** @param window 单个额度观测 @param now 预测起点 @returns 该窗口剩余额度，缺失或过期时返回空值 */
+export function remainingTokens(window: WindowData | null, now: number) {
+  return bucket(window, now, 0)?.left ?? null
 }
 
-const balance = (w: Wallet) => Math.min(w.short.left, w.week.left)
+/** @param account 账号观测 @param now 预测起点 @returns 每个实际窗口独立扣减，已知缺失窗口会阻止整户参与模拟 */
+function wallet(account: Account, now: number): Wallet | null {
+  const short = bucket(account.short, now, 5 * HOUR)
+  const week = bucket(account.week, now, WEEK)
+  if (
+    (!short && (account.short || account.shortExpected)) ||
+    (!week && (account.week || account.weekExpected))
+  )
+    return null
+  const windows = [short, week].filter((w): w is Bucket => w !== null)
+  if (!windows.length || (windows.length === 1 && !(account.short ?? account.week)?.confirmed)) return null
+  return { windows, week, weight: 0 }
+}
+
+const balance = (w: Wallet) => Math.min(...w.windows.map((b) => b.left))
 
 /** @param wallets 可用账号池 @param demand 当前时间片需求 @returns 未满足的 Token 数量 */
 function spend(wallets: Wallet[], demand: number) {
@@ -122,8 +139,7 @@ function spend(wallets: Wallet[], demand: number) {
     for (const w of active) {
       const share = demand * (total ? w.weight / total : 1 / active.length)
       const used = Math.min(share, balance(w))
-      w.short.left -= used
-      w.week.left -= used
+      for (const window of w.windows) window.left -= used
       overflow += share - used
     }
     // 只有触顶账号才产生溢出，将它剔除后把剩余负载交给仍可用的账号。
@@ -138,7 +154,7 @@ function spend(wallets: Wallet[], demand: number) {
  */
 function simulate(wallets: Wallet[], now: number, predict: (time: number) => number | null) {
   const points: Point[] = []
-  const windows = wallets.flatMap((w) => [w.short, w.week])
+  const windows = wallets.flatMap((w) => w.windows)
   let time = now
   for (let i = 1; i <= 168; i++) {
     const end = now + i * HOUR
@@ -169,7 +185,7 @@ function simulate(wallets: Wallet[], now: number, predict: (time: number) => num
       gap,
       resets,
       available: wallets.reduce((s, w) => s + balance(w), 0),
-      weekly: wallets.reduce((s, w) => s + w.week.left, 0),
+      weekly: wallets.reduce((s, w) => s + (w.week?.left ?? 0), 0),
     })
   }
   return points
@@ -192,34 +208,34 @@ function backtest(totals: Map<number, number | null>, now: number, days: number)
   return actual ? (100 * error) / actual : null
 }
 
-/** @param selected 去重后的容量池 @param sources 需求来源 @param now 当前时间戳 @param days 历史天数 @param model 仅筛选需求模型
+/** @param accounts 全部账号的用量 @param selectedIds 筛选后参与供给的账号 @param now 当前时间戳 @param days 历史天数 @param model 仅筛选需求模型
  * @returns 可估算账号合计、预测序列与滚动回测误差
  */
 export function forecast(
-  selected: Account[],
-  sources: Account[],
+  accounts: Account[],
+  selectedIds: ReadonlySet<string>,
   now: number,
   days: number,
   model: string,
 ) {
   const wallets: Wallet[] = []
-  const totals = aggregate(sources, model)
+  const totals = aggregate(accounts, model)
   const predict = train(totals, now, days)
-  for (const a of selected) {
-    const short = bucket(a.short, now, 5 * HOUR)
-    const week = bucket(a.week, now, WEEK)
-    if (!short || !week) continue
-    const weight = a.hours.reduce((sum, [time, name, tokens]) => {
+  for (const a of accounts) {
+    if (!selectedIds.has(a.id)) continue
+    const entry = wallet(a, now)
+    if (!entry) continue
+    entry.weight = a.hours.reduce((sum, [time, name, tokens]) => {
       if ((days && time < now - days * DAY) || (model && model !== name)) return sum
       return sum + (tokens ?? 0)
     }, 0)
-    wallets.push({ short, week, weight })
+    wallets.push(entry)
   }
   const sum = (f: (w: Wallet) => number) => wallets.reduce((s, w) => s + f(w), 0)
   const current = sum(balance)
-  const weekly = sum((w) => w.week.left)
-  const capacity = sum((w) => Math.min(w.short.capacity, w.week.capacity))
-  const weeklyCapacity = sum((w) => w.week.capacity)
+  const weekly = sum((w) => w.week?.left ?? 0)
+  const capacity = sum((w) => Math.min(...w.windows.map((b) => b.capacity)))
+  const weeklyCapacity = sum((w) => w.week?.capacity ?? 0)
   // 需求可单独预测。没有容量证据时保留需求总量，隐藏余额和缺口。
   const timeline = predict ? simulate(wallets, now, predict) : []
   const demand = timeline.length ? timeline.reduce((sum, p) => sum + p.demand, 0) : null
