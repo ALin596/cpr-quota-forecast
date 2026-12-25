@@ -19,7 +19,7 @@ fn fixture(method: &str, input: &[u8], now: i64) -> Value {
                         "protocol":"openai", "operation":"generate", "endpoint":"responses",
                         "client_transport":"http", "started_at_ms":now-2000,
                         "completed_at_ms":now-1000, "outcome":"succeeded",
-                        "tokens":{"total_tokens":"400"}, "cost":{"kind":"unavailable"}
+                        "tokens":{"total_tokens":"400"}, "cost":{"kind":"known","source":"calculated","currency":"USD","amount":"0.25"}
                     }
                 }
             }]}})
@@ -169,12 +169,15 @@ async fn management_reads_history_without_upstream_refresh() {
                         assert_eq!(data["hours"]["a"][0][2], 400);
                     } else if id == 5 {
                         assert_eq!(data["hours"][0][2], 400);
+                        assert_eq!(data["hours"][0][3], 0.25);
+                        assert_eq!(data["short"]["usdCapacity"], 1.25);
                     } else if id == 7 {
                         assert_eq!(data["version"], 1);
                         assert_eq!(saved["value"]["days"], 14);
                     } else {
                         assert_eq!(data["short"]["capacity"], 2000.0);
                         assert_eq!(data["week"]["capacity"], 8000.0);
+                        assert_eq!(data["week"]["usdCapacity"], 5.0);
                         assert!(data["hours"].is_null());
                     }
                     break;

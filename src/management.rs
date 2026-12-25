@@ -119,7 +119,7 @@ async fn route(
             if previous["plan"] != plan {
                 previous = Value::Null;
             }
-            if path == "api/preview" && !previous.is_null() {
+            if path == "api/preview" && previous["schema"] == 2 {
                 return Ok(previous);
             }
             let quota = host.quota_details(query).await?;

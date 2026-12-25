@@ -92,3 +92,35 @@ test('仅短窗每五小时恢复，周容量为空', () => {
   assert.equal(result.points[4].available, 10)
   assert.equal(result.points[4].gap, 3)
 })
+
+test('相同费用下按所选模型折算容量、需求和缺口，容量回测与模型无关', () => {
+  const a = account(1000, 5000, 0)
+  Object.assign(a.short!, { usdCapacity: 10, used: 90, comparison: [10, 0, 8] })
+  Object.assign(a.week!, { usdCapacity: 50, comparison: [30, 2, 4] })
+  a.hours = []
+  for (let i = 1; i <= 672; i++) {
+    a.hours.push([now - i * HOUR, '低价', 500, 2], [now - i * HOUR, '高价', 100, 2])
+  }
+  for (const [model, rate, hourly] of [['低价', 250, 500], ['高价', 50, 100], ['', 150, 600]] as const) {
+    const result = forecast([a], new Set(['a']), now, 28, model)
+    assert.equal(result.current, rate)
+    assert.equal(result.weekly, 50 * rate)
+    assert.equal(result.points[0].gap, hourly - rate)
+    assert.equal(result.demand, hourly * 168)
+    assert.deepEqual(result.comparison, { tested: 2, cost: 5, tokens: 30 })
+  }
+  a.week!.usdCapacity = null
+  assert.equal(forecast([a], new Set(['a']), now, 28, '').count, 0)
+})
+
+test('费用缺失的小时跳过，完全无费用时整池使用原始 Token', () => {
+  const a = account(10, 100, 2)
+  const ids = new Set(['a'])
+  assert.equal(forecast([a], ids, now, 28, '').rate, null)
+  for (const row of a.hours) row[3] = 1
+  a.hours.push([now - 7 * day, 'm', 5000, null])
+  const result = forecast([a], ids, now, 28, '')
+  assert.equal(result.rate, 2)
+  assert.equal(result.demand, 336)
+  assert.equal(result.wape, null)
+})

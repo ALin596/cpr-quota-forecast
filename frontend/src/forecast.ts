@@ -7,6 +7,9 @@ export interface WindowData {
   reset: number | null
   capacity: number | null
   samples: number
+  usdCapacity?: number | null
+  pricedSamples?: number
+  comparison?: [actual: number, costError: number, tokenError: number] | null
   confirmed?: boolean
 }
 export interface Account {
@@ -22,7 +25,7 @@ export interface Account {
   observed: number | null
   short: WindowData | null
   week: WindowData | null
-  hours: [number, string, number | null][]
+  hours: [hour: number, model: string, tokens: number | null, usd?: number | null][]
   error?: string
 }
 
@@ -52,14 +55,34 @@ function weekday(time: number) {
   return (Math.floor((time + 8 * HOUR) / DAY) + 3) % 7
 }
 
-/** @param accounts 当前需求范围 @param model 实际模型名，空值表示全部 @returns 按完成小时合计的用量及缺失标记 */
-function aggregate(accounts: Account[], model: string) {
+/** @param accounts 全部需求账号 @param model 目标模型，空值代表实际组合
+ * @param now 预测起点 @param days 历史天数，零表示全部
+ * @returns 每美元对应的历史 Token 数。无成对计量时整池沿用原始 Token。
+ */
+function conversion(accounts: Account[], model: string, now: number, days: number) {
+  const end = Math.floor(now / HOUR) * HOUR
+  let tokens = 0
+  let cost = 0
+  for (const a of accounts) {
+    for (const [hour, name, count, usd] of a.hours) {
+      if (hour >= end || (days && hour < end - days * DAY) || (model && name !== model)) continue
+      if (count == null || usd == null) continue
+      tokens += count
+      cost += usd
+    }
+  }
+  return tokens && cost ? tokens / cost : null
+}
+
+/** @param accounts 当前需求范围 @param model 实际模型名，空值表示全部 @param priced 是否按美元训练 @returns 按完成小时合计的用量及缺失标记 */
+function aggregate(accounts: Account[], model: string, priced: boolean) {
   const totals = new Map<number, number | null>()
   for (const account of accounts) {
-    for (const [hour, name, tokens] of account.hours) {
+    for (const [hour, name, tokens, usd] of account.hours) {
       if (model && model !== name) continue
+      const amount = priced ? (usd ?? null) : tokens
       const previous = totals.get(hour)
-      totals.set(hour, previous === null || tokens === null ? null : (previous ?? 0) + tokens)
+      totals.set(hour, previous === null || amount === null ? null : (previous ?? 0) + amount)
     }
   }
   return totals
@@ -95,6 +118,18 @@ export function train(totals: Map<number, number | null>, cutoff: number, days: 
   return (time: number) => {
     const bin = bins.get(key(time))
     return bin ? bin.sum / bin.weight : null
+  }
+}
+
+/** @param window 账号原始窗口 @param rate 当前模型每美元的等效 Token 数，空值使用原始用量
+ * @returns 表格和模拟共用的容量及样本数，费用模式下缺少定价样本的窗口无法估算
+ */
+export function tokenWindow(window: WindowData | null, rate: number | null) {
+  if (!window || rate === null) return window
+  return {
+    ...window,
+    capacity: window.usdCapacity ? window.usdCapacity * rate : null,
+    samples: window.pricedSamples ?? 0,
   }
 }
 
@@ -208,7 +243,7 @@ function backtest(totals: Map<number, number | null>, now: number, days: number)
   return actual ? (100 * error) / actual : null
 }
 
-/** @param accounts 全部账号的用量 @param selectedIds 筛选后参与供给的账号 @param now 当前时间戳 @param days 历史天数 @param model 仅筛选需求模型
+/** @param accounts 全部账号的用量 @param selectedIds 筛选后参与供给的账号 @param now 当前时间戳 @param days 历史天数 @param model 筛选需求并确定容量折算比例
  * @returns 可估算账号合计、预测序列与滚动回测误差
  */
 export function forecast(
@@ -219,15 +254,25 @@ export function forecast(
   model: string,
 ) {
   const wallets: Wallet[] = []
-  const totals = aggregate(accounts, model)
+  const rate = conversion(accounts, model, now, days)
+  const totals = aggregate(accounts, model, rate !== null)
   const predict = train(totals, now, days)
+  let actual = 0, costError = 0, tokenError = 0, tested = 0
   for (const a of accounts) {
     if (!selectedIds.has(a.id)) continue
-    const entry = wallet(a, now)
+    for (const window of [a.short, a.week]) {
+      if (!window?.comparison) continue
+      const [delta, cost, tokens] = window.comparison
+      actual += delta
+      costError += cost
+      tokenError += tokens
+      tested++
+    }
+    const entry = wallet({ ...a, short: tokenWindow(a.short, rate), week: tokenWindow(a.week, rate) }, now)
     if (!entry) continue
-    entry.weight = a.hours.reduce((sum, [time, name, tokens]) => {
+    entry.weight = a.hours.reduce((sum, [time, name, tokens, usd]) => {
       if ((days && time < now - days * DAY) || (model && model !== name)) return sum
-      return sum + (tokens ?? 0)
+      return sum + ((rate === null ? tokens : usd) ?? 0)
     }, 0)
     wallets.push(entry)
   }
@@ -237,10 +282,16 @@ export function forecast(
   const capacity = sum((w) => Math.min(...w.windows.map((b) => b.capacity)))
   const weeklyCapacity = sum((w) => w.week?.capacity ?? 0)
   // 需求可单独预测。没有容量证据时保留需求总量，隐藏余额和缺口。
-  const timeline = predict ? simulate(wallets, now, predict) : []
+  // 训练和回测使用原始费用，模拟时对所有供需应用同一倍率，避免将未来折算比例带入回测。
+  const timeline = predict ? simulate(wallets, now, (time) => {
+    const amount = predict(time)
+    return amount === null ? null : amount * (rate ?? 1)
+  }) : []
   const demand = timeline.length ? timeline.reduce((sum, p) => sum + p.demand, 0) : null
   const points = wallets.length ? timeline : []
   return {
+    rate,
+    comparison: actual ? { tested, cost: 100 * costError / actual, tokens: 100 * tokenError / actual } : null,
     current,
     weekly,
     capacity,

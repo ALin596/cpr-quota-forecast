@@ -9,7 +9,7 @@ import {
   ChartNoAxesCombined,
   TriangleAlert,
 } from 'lucide-vue-next'
-import { remainingTokens, forecast, type Account, type WindowData } from './forecast'
+import { remainingTokens, tokenWindow, forecast, type Account, type WindowData } from './forecast'
 import { stamp, compact } from './format'
 import {
   directory,
@@ -25,7 +25,7 @@ import MultiSelect from './MultiSelect.vue'
 
 const accounts = shallowRef<Account[]>([])
 const now = ref(0)
-const tabs = ['预测概览', '账号额度', '参数配置'] as const
+const tabs = ['预测概览', '参数配置'] as const
 const tab = ref<(typeof tabs)[number]>('预测概览')
 const settings = ref<Settings>({
   groups: [],
@@ -91,8 +91,8 @@ const result = computed(() =>
   ),
 )
 const points = computed(() => result.value.points)
-// 选择变化或同步替换了账号集合后，旧的上游查询确认不再适用。
-watch(selected, () => {
+// 切换页面、选择变化或同步替换账号后，旧的上游查询确认不再适用。
+watch([selected, tab], () => {
   confirmation.value = []
 })
 const gap = computed(() => points.value.reduce((s, p) => s + p.gap, 0))
@@ -104,21 +104,7 @@ const failed = computed(() => accounts.value.filter((a) => a.error).length)
 const expired = (a: Account) => [a.short, a.week].some((w) => w?.reset && w.reset <= now.value)
 const expiredList = computed(() => selected.value.filter(expired))
 const remaining = (w: WindowData | null) => (w?.used == null ? null : Math.max(0, 100 - w.used))
-const windows = (a: Account) => [a.short, a.week]
-const resets = computed(() => {
-  const groups = new Map<string, { time: number; count: number; name: string }>()
-  for (const a of selected.value) {
-    windows(a).forEach((w, index) => {
-      if (!w?.reset || w.reset <= now.value) return
-      const name = index ? '周额度' : '5 小时额度'
-      const key = name + w.reset
-      const row = groups.get(key) ?? { time: w.reset, name, count: 0 }
-      row.count++
-      groups.set(key, row)
-    })
-  }
-  return [...groups.values()].sort((a, b) => a.time - b.time)
-})
+const windows = (a: Account) => [tokenWindow(a.short, result.value.rate), tokenWindow(a.week, result.value.rate)]
 const units = (n: number, base: number) =>
   !base ? '—' : percent.value ? ((n * 100) / base).toFixed(1) + '%' : compact(n)
 const theme = () => {
@@ -205,7 +191,7 @@ function showWindow(a: Account, index: number) {
   }
   if (!w.reset || w.used === null) return '观测不完整'
   if (w.reset <= now.value) return '观测已过期'
-  if (!w.capacity) return '有效样本不足'
+  if (!w.capacity) return result.value.rate === null ? '有效样本不足' : '费用样本不足'
   return compact(remainingTokens(w, now.value))
 }
 
@@ -271,13 +257,6 @@ onUnmounted(() => {
         <Clock3 :size="15" />上海时间 · {{ snapshot ? stamp(snapshot.now) + ' 更新' : '本地快照' }}
       </div>
       <div class="actions">
-        <button
-          v-if="tab === '账号额度'"
-          :disabled="!!busy || !selected.length"
-          @click="confirmation = selected"
-        >
-          <CloudDownload :size="16" />查询上游额度
-        </button>
         <button class="primary" :disabled="!!busy" @click="sync()">
           <RefreshCw :size="15" :class="{ spin: busy }" />{{ busy || '同步数据' }}
         </button>
@@ -286,13 +265,6 @@ onUnmounted(() => {
     <div v-if="error" class="notice warn" role="alert">{{ error }}</div>
     <div v-if="report" class="notice" role="status">
       {{ report }}<button @click="report = ''">关闭</button>
-    </div>
-    <div v-if="confirmation.length" class="notice warn">
-      将通过 CPR 向上游查询 {{ confirmation.length }} 个账号，可能同步账号可用状态
-      <div class="actions">
-        <button @click="confirmation = []">取消</button
-        ><button class="primary" :disabled="!!busy" @click="queryUpstream">确认查询</button>
-      </div>
     </div>
     <section class="panel scope">
       <div class="heading">
@@ -312,9 +284,9 @@ onUnmounted(() => {
           <option value="disabled">已停用</option>
         </select>
       </div>
-      <div v-if="tab !== '账号额度'" class="filters demand">
+      <div class="filters demand">
         <span>全部账号历史用量</span>
-        <select v-model="settings.model" aria-label="需求模型">
+        <select v-model="settings.model" aria-label="需求与额度折算模型">
           <option value="">全部模型</option>
           <option v-for="m in models" :key="m">{{ m }}</option>
           <option v-if="settings.model && !models.includes(settings.model)" :value="settings.model">
@@ -369,12 +341,12 @@ onUnmounted(() => {
         <div class="foot">筛选变更后自动重算。重建会重新扫描 CPR 留存的全部历史请求。</div>
       </section>
     </template>
-    <template v-else-if="tab === '预测概览'">
+    <template v-else>
       <section class="metrics">
         <article>
           <div><Activity :size="17" />当前可用</div>
           <strong>{{ units(result.current, result.capacity) }}</strong
-          ><small>可估算 {{ result.count }} / {{ selected.length }} 个账号</small>
+          ><small>{{ result.rate === null ? '原始 Token' : '按费用折算' }} · 可估算 {{ result.count }} / {{ selected.length }} 个账号</small>
         </article>
         <article>
           <div><CalendarDays :size="17" />周剩余额度</div>
@@ -431,74 +403,82 @@ onUnmounted(() => {
             >小时末最低可用 <b>{{ compact(lowest.available) }} Token</b> · {{ stamp(lowest.time) }}</span
           ><span
             >近 7 天需求回测 WAPE {{ result.wape === null ? '样本不足' : result.wape.toFixed(1) + '%' }}</span
-          ><span>后续重置按固定周期推算</span>
+          ><span v-if="result.comparison">
+            容量回测 WAPE（{{ result.comparison.tested }} 个窗口）· 费用 {{ result.comparison.cost.toFixed(1) }}%
+            · 原始 Token {{ result.comparison.tokens.toFixed(1) }}%
+          </span>
+          <span v-else>容量回测样本不足</span>
+          <span>后续重置按固定周期推算</span>
         </div>
       </section>
       <section class="panel">
-        <div class="heading"><h2>下次额度重置</h2></div>
-        <div class="schedule">
-          <div v-for="r in resets" :key="r.time + r.name">
-            <b>{{ stamp(r.time) }}</b> {{ r.name }} · {{ r.count }} 个账号
+        <div class="heading">
+          <h2>
+            账号额度 <small>{{ selected.length }}</small>
+          </h2>
+          <div class="actions">
+            <button v-if="expiredList.length" :disabled="!!busy" @click="confirmation = expiredList">
+              查询已过期账号
+            </button>
+            <button :disabled="!!busy || !selected.length" @click="confirmation = selected">
+              <CloudDownload :size="16" />查询上游额度
+            </button>
           </div>
-          <small v-if="!resets.length">暂无已知重置时间</small>
         </div>
+        <div v-if="confirmation.length" class="notice warn">
+          将通过 CPR 向上游查询 {{ confirmation.length }} 个账号，可能同步账号可用状态
+          <div class="actions">
+            <button @click="confirmation = []">取消</button
+            ><button class="primary" :disabled="!!busy" @click="queryUpstream">确认查询</button>
+          </div>
+        </div>
+        <div class="scroll">
+          <table>
+            <thead>
+              <tr>
+                <th>账号 / 分组</th>
+                <th>套餐 / 状态</th>
+                <th>5 小时剩余 Token</th>
+                <th>周剩余 Token</th>
+                <th>5 小时剩余 / 重置</th>
+                <th>周剩余 / 重置</th>
+                <th>观测时间</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody>
+              <tr v-for="a in selected" :key="a.id">
+                <td>
+                  {{ a.name }}<small>{{ a.groups.map((g) => g.name).join('、') || '未分组' }}</small>
+                  <small v-if="a.error || a.cacheError" class="risk">{{ a.error || a.cacheError }}</small>
+                </td>
+                <td>
+                  {{ a.planType || '未知'
+                  }}<small :class="{ enabled: a.enabled }">{{ a.enabled ? '已启用' : '已停用' }}</small>
+                </td>
+                <!-- 同一账号的两个窗口独立显示，过期或缺失的窗口仅影响对应列与合计资格。 -->
+                <td v-for="(w, index) in windows(a)" :key="'tokens' + index">
+                  <b>{{ showWindow(a, index) }}</b>
+                  <small v-if="w?.samples"
+                    >{{ w.samples }} 段样本 ·
+                    {{ w.samples >= 6 ? '较高' : w.samples >= 3 ? '中等' : '偏低' }}可信度</small
+                  >
+                </td>
+                <td v-for="(w, index) in windows(a)" :key="'reset' + index">
+                  <div v-if="remaining(w) !== null" class="bar">
+                    <progress :value="remaining(w) ?? 0" max="100" />{{ remaining(w)?.toFixed(1) }}%
+                  </div>
+                  <small>{{ stamp(w?.reset ?? null) }}</small>
+                </td>
+                <td>{{ stamp(a.observed) }}</td>
+                <td><button :disabled="!!busy" @click="confirmation = [a]">查询上游</button></td>
+              </tr>
+            </tbody>
+          </table>
+          <div v-if="!selected.length" class="empty">当前范围内没有账号</div>
+        </div>
+        <div class="foot">双窗口按较小余额计入供给，单窗口按实际余额计入。可信度按有效样本段数分级。</div>
       </section>
     </template>
-    <section v-else class="panel">
-      <div class="heading">
-        <h2>
-          账号额度 <small>{{ selected.length }}</small>
-        </h2>
-        <button v-if="expiredList.length" :disabled="!!busy" @click="confirmation = expiredList">
-          查询已过期账号
-        </button>
-      </div>
-      <div class="scroll">
-        <table>
-          <thead>
-            <tr>
-              <th>账号 / 分组</th>
-              <th>套餐 / 状态</th>
-              <th>5 小时剩余 Token</th>
-              <th>周剩余 Token</th>
-              <th>5 小时剩余 / 重置</th>
-              <th>周剩余 / 重置</th>
-              <th>观测时间</th>
-              <th>操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            <tr v-for="a in selected" :key="a.id">
-              <td>
-                {{ a.name }}<small>{{ a.groups.map((g) => g.name).join('、') || '未分组' }}</small>
-                <small v-if="a.error || a.cacheError" class="risk">{{ a.error || a.cacheError }}</small>
-              </td>
-              <td>
-                {{ a.planType || '未知'
-                }}<small :class="{ enabled: a.enabled }">{{ a.enabled ? '已启用' : '已停用' }}</small>
-              </td>
-              <!-- 同一账号的两个窗口独立显示，过期或缺失的窗口仅影响对应列与合计资格。 -->
-              <td v-for="(w, index) in windows(a)" :key="'tokens' + index">
-                <b>{{ showWindow(a, index) }}</b>
-                <small v-if="w?.samples"
-                  >{{ w.samples }} 段样本 ·
-                  {{ w.samples >= 6 ? '较高' : w.samples >= 3 ? '中等' : '偏低' }}可信度</small
-                >
-              </td>
-              <td v-for="(w, index) in windows(a)" :key="'reset' + index">
-                <div v-if="remaining(w) !== null" class="bar">
-                  <progress :value="remaining(w) ?? 0" max="100" />{{ remaining(w)?.toFixed(1) }}%
-                </div>
-                <small>{{ stamp(w?.reset ?? null) }}</small>
-              </td>
-              <td>{{ stamp(a.observed) }}</td>
-              <td><button :disabled="!!busy" @click="confirmation = [a]">查询上游</button></td>
-            </tr>
-          </tbody>
-        </table>
-        <div v-if="!selected.length" class="empty">当前范围内没有账号</div>
-      </div>
-      <div class="foot">双窗口按较小余额计入供给，单窗口按实际余额计入。可信度按有效样本段数分级。</div>
-    </section>
   </main>
 </template>

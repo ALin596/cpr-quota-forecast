@@ -377,19 +377,6 @@ input[type='search'] {
 input[type='search'] {
   width: 100%;
 }
-.schedule {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(242px, 1fr));
-  gap: 12px;
-  font-size: 13px;
-  color: var(--muted);
-  max-height: 155px;
-  overflow: auto;
-}
-.schedule b {
-  color: var(--text);
-  margin-right: 6px;
-}
 .scope > small {
   margin-top: 10px;
 }

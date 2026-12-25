@@ -1,8 +1,11 @@
+//! 汇总请求用量并从账号额度观测估算窗口容量。
 use gateway_plugin_sdk::{
     PluginFault,
     call::{
         data::{QuotaDetails, QuotaHistoryQuery, QuotaHistorySample, QuotaWindowDetails},
-        services::usage::{ScanUsageRecords, UsageReadFilter, UsageReadItem, UsageRecordFilter},
+        services::usage::{
+            ScanUsageRecords, UsageCost, UsageReadFilter, UsageReadItem, UsageRecordFilter,
+        },
     },
     client::HostClient,
 };
@@ -30,7 +33,28 @@ struct Record {
     started: i64,
     completed: i64,
     model: String,
+    usage: Usage,
+}
+
+#[derive(Clone, Copy, PartialEq)]
+struct Usage {
     tokens: Option<u64>,
+    usd: Option<f64>,
+}
+
+impl Usage {
+    const ZERO: Self = Self {
+        tokens: Some(0),
+        usd: Some(0.),
+    };
+
+    // 任一请求缺少计量时，该维度整段未知，避免低估消耗。
+    fn add(self, other: Self) -> Self {
+        Self {
+            tokens: self.tokens.zip(other.tokens).map(|(a, b)| a + b),
+            usd: self.usd.zip(other.usd).map(|(a, b)| a + b),
+        }
+    }
 }
 
 impl Cache {
@@ -81,11 +105,21 @@ impl Cache {
                     .total_tokens
                     .map(|v| v.get())
                     .or_else(|| Some(t.input_tokens?.get() + t.output_tokens?.get()));
+                // 沿用宿主费用快照，避免重复计算缓存和推理费用。
+                let usd = match data.cost {
+                    UsageCost::Known {
+                        amount, currency, ..
+                    } if currency.eq_ignore_ascii_case("USD") => amount
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|v| v.is_finite() && *v >= 0.),
+                    _ => None,
+                };
                 fresh.entry(id).or_default().push(Record {
                     started: data.started_at_ms,
                     completed,
                     model: data.model.unwrap_or_else(|| "未标明".into()),
-                    tokens,
+                    usage: Usage { tokens, usd },
                 });
             }
         }
@@ -157,9 +191,9 @@ impl Cache {
                 let bucket = history
                     .hours
                     .entry((hour, row.model.clone()))
-                    .or_insert(Some(0));
-                *bucket = bucket.zip(row.tokens).map(|(a, b)| a + b);
-                history.events.push((row.completed, row.tokens));
+                    .or_insert(Usage::ZERO);
+                *bucket = bucket.add(row.usage);
+                history.events.push((row.completed, row.usage));
             }
             history.events.sort_unstable_by_key(|e| e.0);
         }
@@ -176,8 +210,31 @@ struct Series {
 #[derive(Default)]
 pub struct History {
     observations: AccountSeries,
-    hours: BTreeMap<(i64, String), Option<u64>>,
-    events: Vec<(i64, Option<u64>)>,
+    hours: BTreeMap<(i64, String), Usage>,
+    events: Vec<(i64, Usage)>,
+}
+
+#[derive(Default)]
+struct Estimate {
+    tokens: Option<f64>,
+    usd: Option<f64>,
+    samples: usize,
+    priced: usize,
+    confirmed: bool,
+    comparison: Option<[f64; 3]>,
+}
+
+// 按扣额进度加权，降低百分比取整和小区间异常值的影响。
+fn median(values: &mut [(f64, f64)]) -> Option<f64> {
+    values.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let mut remaining = values.iter().map(|v| v.1).sum::<f64>() / 2.;
+    for &(capacity, weight) in values.iter() {
+        remaining -= weight;
+        if remaining <= 0. {
+            return Some(capacity);
+        }
+    }
+    None
 }
 
 impl History {
@@ -185,7 +242,7 @@ impl History {
         Value::Array(
             self.hours
                 .iter()
-                .map(|((hour, model), tokens)| json!([hour, model, tokens]))
+                .map(|((hour, model), usage)| json!([hour, model, usage.tokens, usage.usd]))
                 .collect(),
         )
     }
@@ -196,7 +253,7 @@ impl History {
         quota: QuotaDetails,
         now: i64,
     ) -> Result<Value, PluginFault> {
-        let mut report = json!({"observed":quota.observed_at_ms,"hours":self.hours_json(),"short":null,"week":null,"asOf":now});
+        let mut report = json!({"schema":2,"observed":quota.observed_at_ms,"hours":self.hours_json(),"short":null,"week":null,"asOf":now});
         for w in quota.windows {
             // OpenAI 的通用窗口由 codex 标识，专属模型桶不能再加到账号总量中。
             if !w
@@ -211,20 +268,20 @@ impl History {
                 Some(604800) => "week",
                 _ => continue,
             };
-            let (capacity, count, confirmed) =
-                match self.capacity(host, &quota.account_id, &w, now).await {
-                    Ok(value) => value,
-                    Err(e) => {
-                        report["error"] = json!(e.message);
-                        (None, 0, false)
-                    }
-                };
+            let estimate = match self.capacity(host, &quota.account_id, &w, now).await {
+                Ok(value) => value,
+                Err(e) => {
+                    report["error"] = json!(e.message);
+                    Estimate::default()
+                }
+            };
             let used = if w.limit_reached {
                 Some(100.0)
             } else {
                 w.used_percent
             };
-            report[key] = json!({"used":used,"reset":w.reset_at_ms,"capacity":capacity,"samples":count,"confirmed":confirmed});
+            report[key] = json!({"used":used,"reset":w.reset_at_ms,"capacity":estimate.tokens,"samples":estimate.samples,"confirmed":estimate.confirmed,
+                "usdCapacity":estimate.usd,"pricedSamples":estimate.priced,"comparison":estimate.comparison});
         }
         Ok(report)
     }
@@ -235,16 +292,16 @@ impl History {
         id: &str,
         w: &QuotaWindowDetails,
         now: i64,
-    ) -> Result<(Option<f64>, usize, bool), PluginFault> {
+    ) -> Result<Estimate, PluginFault> {
         if self.events.is_empty() {
-            return Ok((None, 0, false));
+            return Ok(Estimate::default());
         }
         // 同一账号的重叠刷新串行合并，其他账号仍可并行。只在整页读取成功后提交缓存。
         let mut cache = self.observations.lock().await;
         let series = cache.entry(w.key.clone()).or_default();
         if series.end >= now {
             let end = series.readings.partition_point(|r| r.observed_at_ms < now);
-            return Ok(self.measured(&series.readings[..end]));
+            return Ok(self.estimate(&series.readings[..end]));
         }
         let earliest = now - 28 * DAY;
         // 没有新的完成记录时沿用样本，过期样本按滚动范围淘汰。
@@ -255,7 +312,7 @@ impl History {
                 .is_some_and(|(time, _)| *time < series.end)
         {
             series.readings.retain(|s| s.observed_at_ms >= earliest);
-            return Ok(self.measured(&series.readings));
+            return Ok(self.estimate(&series.readings));
         }
         let start = earliest.max(series.end - HOUR);
         let mut cursor = None;
@@ -277,7 +334,7 @@ impl History {
             if series.end == 0 && samples.len() >= threshold {
                 threshold *= 2;
                 samples.reverse();
-                let enough = self.estimate(&samples).1 >= 6;
+                let enough = self.estimate(&samples).priced >= 6;
                 samples.reverse();
                 if enough {
                     break;
@@ -292,24 +349,23 @@ impl History {
             .retain(|r| (earliest..start).contains(&r.observed_at_ms));
         series.readings.extend(samples.into_iter().rev());
         series.end = now;
-        Ok(self.measured(&series.readings))
+        Ok(self.estimate(&series.readings))
     }
 
-    fn measured(&self, samples: &[QuotaHistorySample]) -> (Option<f64>, usize, bool) {
-        let (capacity, count) = self.estimate(samples);
-        (capacity, count, samples.len() >= 2)
-    }
-
-    fn estimate(&self, samples: &[QuotaHistorySample]) -> (Option<f64>, usize) {
+    fn estimate(&self, samples: &[QuotaHistorySample]) -> Estimate {
         let Some(mut base) = samples.first() else {
-            return (None, 0);
+            return Estimate::default();
         };
         let mut values = Vec::new();
+        let mut costs = Vec::new();
+        let mut paired = Vec::new();
         for pair in samples.windows(2) {
             let (prev, current) = (&pair[0], &pair[1]);
             // 套餐更换后旧容量失效。周期切换或读数回落只切断当前差分区间。
             if current.plan_type != prev.plan_type {
                 values.clear();
+                costs.clear();
+                paired.clear();
             }
             if current.plan_type != prev.plan_type
                 // 允许同一周期内的秒级取整偏差，但不能跨过初始重置点。
@@ -329,28 +385,54 @@ impl History {
             let right = self
                 .events
                 .partition_point(|e| e.0 <= current.observed_at_ms);
-            let total: Option<u64> = self.events[left..right].iter().map(|e| e.1).sum();
-            if let Some(tokens) = total.filter(|v| *v > 0) {
-                values.push((tokens as f64 * 100.0 / delta, delta));
+            let total = self.events[left..right]
+                .iter()
+                .fold(Usage::ZERO, |sum, e| sum.add(e.1));
+            if let Some(tokens) = total.tokens.filter(|v| *v > 0) {
+                let capacity = tokens as f64 * 100. / delta;
+                values.push((capacity, delta));
+                if let Some(usd) = total.usd.filter(|v| *v > 0.) {
+                    costs.push((usd * 100. / delta, delta));
+                    paired.push((capacity, delta));
+                }
             }
             base = current;
         }
-        // 按有效进度加权取中位数，减小上游百分比取整及异常区间的影响。
-        values.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let mut remaining = values.iter().map(|v| v.1).sum::<f64>() / 2.0;
-        for &(capacity, weight) in &values {
-            remaining -= weight;
-            if remaining <= 0.0 {
-                return (Some(capacity), values.len());
-            }
+        // 留出最新一段，两种算法只用相同的更早样本预测该段扣额，误差单位为百分点。
+        let comparison = if costs.len() >= 2 {
+            let last = costs.len() - 1;
+            let (usd, actual) = costs[last];
+            let tokens = paired[last].0;
+            let predicted = actual * usd / median(&mut costs[..last]).unwrap();
+            let baseline = actual * tokens / median(&mut paired[..last]).unwrap();
+            Some([
+                actual,
+                (predicted - actual).abs(),
+                (baseline - actual).abs(),
+            ])
+        } else {
+            None
+        };
+        Estimate {
+            tokens: median(&mut values),
+            usd: median(&mut costs),
+            samples: values.len(),
+            priced: costs.len(),
+            confirmed: samples.len() >= 2,
+            comparison,
         }
-        (None, 0)
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn usage(tokens: u64) -> Usage {
+        Usage {
+            tokens: Some(tokens),
+            usd: None,
+        }
+    }
     fn sample(time: i64, used: f64, reset: i64) -> QuotaHistorySample {
         QuotaHistorySample {
             observed_at_ms: time,
@@ -362,7 +444,7 @@ mod tests {
     #[test]
     fn weekly_samples_allow_rounding_but_never_cross_reset() {
         let history = History {
-            events: vec![(2000, Some(300)), (100_100, Some(600))],
+            events: vec![(2000, usage(300)), (100_100, usage(600))],
             ..History::default()
         };
         let samples = [
@@ -370,12 +452,23 @@ mod tests {
             sample(2000, 10., 101_000),
             sample(100_100, 20., 100_000),
         ];
-        assert_eq!(history.measured(&samples), (Some(3000.), 1, true));
+        assert_eq!(history.estimate(&samples).tokens, Some(3000.));
     }
     #[test]
     fn capacity_uses_completed_tokens_and_separate_cycles() {
         let history = History {
-            events: vec![(1, Some(900)), (2, Some(100)), (3, Some(200)), (5, None)],
+            events: vec![
+                (1, usage(900)),
+                (2, usage(100)),
+                (3, usage(200)),
+                (
+                    5,
+                    Usage {
+                        tokens: None,
+                        usd: None,
+                    },
+                ),
+            ],
             ..History::default()
         };
         let samples = [
@@ -385,6 +478,44 @@ mod tests {
             sample(4, 15., 100020),
             sample(5, 25., 100020),
         ];
-        assert_eq!(history.estimate(&samples), (Some(5000.), 1));
+        assert_eq!(history.estimate(&samples).tokens, Some(5000.));
+    }
+
+    #[test]
+    fn holdout_compares_equal_cost_across_model_changes() {
+        let history = History {
+            events: vec![
+                (
+                    2,
+                    Usage {
+                        tokens: Some(500),
+                        usd: Some(1.),
+                    },
+                ),
+                (
+                    3,
+                    Usage {
+                        tokens: Some(100),
+                        usd: Some(1.),
+                    },
+                ),
+                (4, usage(10)),
+            ],
+            ..History::default()
+        };
+        let mut samples = [
+            sample(1, 0., 10),
+            sample(2, 10., 10),
+            sample(3, 20., 10),
+            sample(4, 30., 10),
+        ];
+        let estimate = history.estimate(&samples);
+        assert_eq!(estimate.usd, Some(10.));
+        assert_eq!(estimate.priced, 2);
+        assert_eq!(estimate.comparison, Some([10., 0., 8.]));
+        samples[3].plan_type = Some("pro".into());
+        let changed = history.estimate(&samples);
+        assert_eq!(changed.usd, None);
+        assert_eq!(changed.comparison, None);
     }
 }
