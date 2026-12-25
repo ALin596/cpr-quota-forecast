@@ -226,7 +226,9 @@ struct Estimate {
     capacity_usd: Option<f64>,
     sampled_percent: f64,
     low_sample: bool,
-    incomplete_cost: bool,
+    cycle_cost: Coverage,
+    sample_cost: Coverage,
+    reason: Option<&'static str>,
     confirmed: bool,
 }
 
@@ -246,7 +248,7 @@ impl History {
         quota: QuotaDetails,
         now: i64,
     ) -> Result<Value, PluginFault> {
-        let mut report = json!({"schema":3,"observed":quota.observed_at_ms,"hours":self.hours_json(),"short":null,"week":null,"asOf":now});
+        let mut report = json!({"schema":4,"observed":quota.observed_at_ms,"hours":self.hours_json(),"short":null,"week":null,"asOf":now});
         for w in quota.windows {
             // 专属模型桶与通用额度可能重叠，只汇总 Codex 账号级窗口。
             if !w
@@ -270,6 +272,10 @@ impl History {
                 reset: w.reset_at_ms,
                 ..Estimate::default()
             };
+            // 上游确认耗尽后，零余额独立于重置满额的估算。
+            if result.used == Some(100.) && result.reset.is_some_and(|reset| reset > now) {
+                result.remaining_usd = Some(0.);
+            }
             if let (Some(reset), Some(observed), Some(used)) =
                 (result.reset, quota.observed_at_ms, result.used)
             {
@@ -278,18 +284,25 @@ impl History {
                     && observed <= now
                     && now < reset
                     && (0.0..=100.0).contains(&used)
-                    && !self.events.is_empty()
                 {
-                    let mut cache = self.observations.lock().await;
-                    let series = cache.entry(w.key.clone()).or_default();
-                    match series
-                        .load(host, &quota.account_id, &w.key, start, now)
-                        .await
-                    {
-                        Ok(()) => {
-                            self.estimate(&series.readings, start, observed, used, &mut result)
+                    if self.events.is_empty() {
+                        result.reason = Some(if used == 0. {
+                            "等待新周期采样"
+                        } else {
+                            "本期暂无用量记录"
+                        });
+                    } else {
+                        let mut cache = self.observations.lock().await;
+                        let series = cache.entry(w.key.clone()).or_default();
+                        match series
+                            .load(host, &quota.account_id, &w.key, start, now)
+                            .await
+                        {
+                            Ok(()) => {
+                                self.estimate(&series.readings, start, observed, used, &mut result)
+                            }
+                            Err(e) => report["error"] = json!(e.message),
                         }
-                        Err(e) => report["error"] = json!(e.message),
                     }
                 }
             }
@@ -353,18 +366,24 @@ impl History {
         if let (Some(plan), Some(last)) = (&self.plan, previous.and_then(|p| p.plan_type.as_ref()))
             && !plan.eq_ignore_ascii_case(last)
         {
+            result.reason = Some("套餐已变更，等待新观测");
             return;
         }
         let left = self.events.partition_point(|e| e.0 < cycle_start);
         let right = self.events.partition_point(|e| e.0 <= observed);
         if left >= right {
+            result.reason = Some(if used == 0. {
+                "等待新周期采样"
+            } else {
+                "本期暂无用量记录"
+            });
             return;
         }
         let cycle = &self.events[left..right];
-        result.used_usd = known_usd(cycle);
-        result.incomplete_cost = cycle.iter().any(|e| e.1.usd.is_none());
+        (result.used_usd, result.cycle_cost) = summarize_cost(cycle);
         result.confirmed = !anchors.is_empty() || (!interrupted && left > 0);
         if high - used > 1. {
+            result.reason = Some("额度回落，等待重新采样");
             return;
         }
         // 最近三个达到 5 个百分点的完整段加尾段，共用同一个分母。
@@ -375,20 +394,36 @@ impl History {
         let (progress, amount) = if blocks > 0 {
             let (base, percent) = anchors[anchors.len() - 1 - blocks];
             let first = cycle.partition_point(|e| e.0 <= base);
-            (used - percent, known_usd(&cycle[first..]))
+            let (amount, coverage) = summarize_cost(&cycle[first..]);
+            result.sample_cost = coverage;
+            (used - percent, amount)
         } else if !interrupted && left > 0 {
             // SDK 没有账号加入时间，仅周期前已有请求记录时允许从零累计。
+            result.sample_cost = result.cycle_cost;
             (used, result.used_usd)
         } else {
+            result.reason = Some(if result.used_usd.is_none() {
+                "暂无可用美元费用"
+            } else if !anchors.is_empty() || used < 5. {
+                "采样进度不足 5 个百分点"
+            } else {
+                "等待配对观测"
+            });
             return;
         };
+        result.sampled_percent = progress;
         let Some(usd) = amount else {
+            result.reason = Some(if result.sample_cost.total == 0 {
+                "样本内暂无用量"
+            } else {
+                "样本内无美元费用"
+            });
             return;
         };
         if progress < 5. {
+            result.reason = Some("采样进度不足 5 个百分点");
             return;
         }
-        result.sampled_percent = progress;
         result.low_sample = progress < 10. || blocks == 1;
         // 中途加入时，本周期已记金额加余额小于满额；重置需恢复完整的 100 个百分点。
         result.capacity_usd = Some(usd * 100. / progress);
@@ -396,9 +431,27 @@ impl History {
     }
 }
 
-// 保留明确记录的零费用，部分缺失时仅汇总已知金额并由窗口标记覆盖缺口。
-fn known_usd(events: &[(i64, Usage)]) -> Option<f64> {
-    events.iter().filter_map(|e| e.1.usd).reduce(|a, b| a + b)
+#[derive(Default, Clone, Copy, serde::Serialize)]
+struct Coverage {
+    total: usize,
+    missing: usize,
+}
+
+// 按同一批请求计算金额与覆盖率。明确记录的零美元也计入已知费用。
+fn summarize_cost(events: &[(i64, Usage)]) -> (Option<f64>, Coverage) {
+    let mut missing = 0;
+    let mut total_usd = 0.;
+    for (_, usage) in events {
+        match usage.usd {
+            Some(amount) => total_usd += amount,
+            None => missing += 1,
+        }
+    }
+    let total = events.len();
+    (
+        (missing < total).then_some(total_usd),
+        Coverage { total, missing },
+    )
 }
 
 impl Series {
@@ -465,6 +518,7 @@ mod tests {
     #[test]
     fn recent_three_blocks_include_tail_and_exclude_later_requests() {
         let data = history(&[
+            (1, None),
             (2, Some(50.)),
             (3, Some(5.)),
             (4, Some(5.)),
@@ -481,6 +535,9 @@ mod tests {
         ];
         let mut result = Estimate::default();
         data.estimate(&readings, 1, 6, 52., &mut result);
+        assert_eq!(result.cycle_cost.missing, 1);
+        assert_eq!(result.sample_cost.missing, 0);
+        assert_eq!(result.sample_cost.total, 4);
         assert_eq!(result.used_usd, Some(67.));
         assert_eq!(result.sampled_percent, 17.);
         assert_eq!(result.remaining_usd, Some(48.));
@@ -525,7 +582,11 @@ mod tests {
             let mut result = Estimate::default();
             data.estimate(&[], 1, 2, 10., &mut result);
             assert_eq!(result.remaining_usd, amount.map(|v| v * 9.));
-            assert!(result.incomplete_cost);
+            assert_eq!(result.cycle_cost.total, 2);
+            assert_eq!(
+                result.sample_cost.missing,
+                if amount.is_some() { 1 } else { 2 }
+            );
         }
     }
 }

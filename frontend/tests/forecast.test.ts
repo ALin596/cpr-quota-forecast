@@ -9,7 +9,8 @@ const day = HOUR * 24
 function account(short: number, week: number, load: number): Account {
   const window = (capacityUsd: number, hours: number) => ({
     used: 0, reset: now + hours * HOUR, capacityUsd, remainingUsd: capacityUsd,
-    usedUsd: 0, sampledPercent: 15, lowSample: false, incompleteCost: false, confirmed: false,
+    usedUsd: 0, sampledPercent: 15, lowSample: false, reason: null,
+    cycleCost: { total: 3, missing: 0 }, sampleCost: { total: 3, missing: 0 }, confirmed: false,
   })
   return {
     id: 'a',
@@ -133,4 +134,19 @@ test('缺少费用时保留供给和真实 Token，零费用可训练，部分�
   assert.equal(result.todayTokens, 123)
   assert.equal(result.current, 10)
   assert.equal(result.points.length, 0)
+})
+
+test('上游耗尽但满额未知时可显示零余额，过期后失效，未知满额不参与重置模拟', () => {
+  const a = account(10, 100, 2)
+  Object.assign(a.week!, { used: 100, remainingUsd: 0, capacityUsd: null })
+  const ids = new Set(['a'])
+  const result = forecast([a], ids, now, 28, '')
+  assert.equal(result.exhausted, 1)
+  assert.equal(result.weekCount, 1)
+  assert.equal(result.current, 0)
+  assert.equal(result.points.length, 0)
+  a.week!.reset = now
+  const expired = forecast([a], ids, now, 28, '')
+  assert.equal(expired.exhausted, 0)
+  assert.equal(expired.weekCount, 0)
 })

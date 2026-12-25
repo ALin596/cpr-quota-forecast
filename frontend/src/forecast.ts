@@ -2,6 +2,11 @@ export const HOUR = 3_600_000
 const DAY = 24 * HOUR
 const WEEK = 7 * DAY
 
+export interface Coverage {
+  total: number
+  missing: number
+}
+
 export interface WindowData {
   used: number | null
   reset: number | null
@@ -10,7 +15,9 @@ export interface WindowData {
   capacityUsd: number | null
   sampledPercent: number
   lowSample: boolean
-  incompleteCost: boolean
+  cycleCost: Coverage
+  sampleCost: Coverage
+  reason: string | null
   confirmed: boolean
 }
 export interface Account {
@@ -230,6 +237,8 @@ export function forecast(
 ) {
   const wallets: Wallet[] = []
   const weeks: Bucket[] = []
+  let exhausted = 0
+  let exhaustedWeeks = 0
   const { totals, missingHours, todayTokens } = aggregate(accounts, model, now, days)
   const predict = train(totals, now, days)
   for (const a of accounts) {
@@ -237,8 +246,14 @@ export function forecast(
     // 短窗刚重置时仍可统计周余额，只有约束完整的账号参与后续调度。
     const week = bucket(a.week, now, WEEK)
     if (week) weeks.push(week)
+    const empty = (w: WindowData | null) => w?.used === 100 && w.reset !== null && w.reset > now
+    if (!week && empty(a.week)) exhaustedWeeks++
     const entry = wallet(a, now, week)
-    if (!entry) continue
+    if (!entry) {
+      // 任一窗口耗尽即可确认当前不可用，未取得满额估值时不能模拟下一次恢复。
+      if (empty(a.short) || empty(a.week)) exhausted++
+      continue
+    }
     entry.weight = a.hours.reduce((sum, [time, name, , usd]) => {
       if ((days && time < now - days * DAY) || (model && model !== name)) return sum
       return sum + (usd ?? 0)
@@ -262,7 +277,9 @@ export function forecast(
     weekly,
     capacity,
     weeklyCapacity,
-    weekCount: weeks.length,
+    weekCount: weeks.length + exhaustedWeeks,
+    exhausted,
+    exhaustedWeeks,
     simulatedWeeklyCapacity,
     count: wallets.length,
     points,

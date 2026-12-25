@@ -9,7 +9,7 @@ import {
   ChartNoAxesCombined,
   TriangleAlert,
 } from 'lucide-vue-next'
-import { forecast, type Account, type WindowData } from './forecast'
+import { forecast, type Account, type Coverage, type WindowData } from './forecast'
 import { stamp, compact, money } from './format'
 import {
   directory,
@@ -184,6 +184,12 @@ async function save() {
   }
 }
 
+/** @param coverage 当前周期或采样段的费用计量 @returns 缺失条数及覆盖率，避免少量缺失被舍入为全覆盖 */
+function coverageText({ total, missing }: Coverage) {
+  const percent = ((total - missing) * 100 / total).toFixed(2)
+  return `覆盖 ${percent === '100.00' && missing ? '<100' : percent}% · 缺 ${missing}/${total} 条`
+}
+
 /** @param a 账号快照 @param index 依次为短窗和周窗口 @returns 当前窗口可用量或具体缺失原因 */
 function showWindow(a: Account, index: number) {
   const w = windows(a)[index]
@@ -194,7 +200,9 @@ function showWindow(a: Account, index: number) {
   }
   if (!w.reset || w.used === null) return '观测不完整'
   if (w.reset <= now.value) return '观测已过期'
-  return w.remainingUsd === null ? '费用或进度不足' : money(w.remainingUsd)
+  if (w.remainingUsd !== null) return money(w.remainingUsd)
+  if (a.error) return '读取失败'
+  return w.reason ?? '等待有效观测'
 }
 
 /** 按确认时的账号清单串行访问上游，每个账号只尝试一次，离开页面后停止发起新查询 */
@@ -347,13 +355,13 @@ onUnmounted(() => {
       <section class="metrics">
         <article>
           <div><Activity :size="17" />当前可用</div>
-          <strong>{{ units(result.current, result.capacity, result.count > 0) }}</strong
-          ><small>可估算 {{ result.count }} / {{ selected.length }} 个账号</small>
+          <strong>{{ units(result.current, result.capacity, result.count + result.exhausted > 0) }}</strong
+          ><small>可模拟 {{ result.count }} / {{ selected.length }} 个账号</small>
         </article>
         <article>
           <div><CalendarDays :size="17" />周剩余额度</div>
           <strong>{{ units(result.weekly, result.weeklyCapacity, result.weekCount > 0) }}</strong
-          ><small>周额度可估算 {{ result.weekCount }} / {{ selected.length }} 个账号</small>
+          ><small>周余额已知 {{ result.weekCount }} / {{ selected.length }} 个账号</small>
         </article>
         <article>
           <div><ChartNoAxesCombined :size="17" />7 天预计需求</div>
@@ -407,7 +415,7 @@ onUnmounted(() => {
             >近 7 天需求回测 WAPE {{ result.wape === null ? '样本不足' : result.wape.toFixed(1) + '%' }}</span
           ><span>今日已记录 {{ compact(result.todayTokens) }} Token</span>
           <span v-if="result.missingHours" class="risk">已跳过 {{ result.missingHours }} 个费用缺失小时</span>
-          <span v-if="result.weekCount && result.weeklyCapacity !== result.simulatedWeeklyCapacity">走势仅含可模拟账号</span>
+          <span v-if="result.exhausted || result.exhaustedWeeks || result.weeklyCapacity !== result.simulatedWeeklyCapacity">走势仅含可模拟账号</span>
           <span>后续重置按固定周期推算</span>
         </div>
       </section>
@@ -460,7 +468,9 @@ onUnmounted(() => {
                 <td v-for="(w, index) in windows(a)" :key="'usd' + index">
                   <b>{{ showWindow(a, index) }}</b>
                   <small v-if="w?.usedUsd != null">本期已记 {{ money(w.usedUsd) }}</small>
-                  <small v-if="w?.incompleteCost" class="risk">费用记录不完整</small>
+                  <small v-if="w?.cycleCost.missing">本期费用{{ coverageText(w.cycleCost) }}</small>
+                  <small v-if="w?.sampleCost.missing" class="risk">预测样本{{ coverageText(w.sampleCost) }}</small>
+                  <small v-if="w?.remainingUsd === 0 && w.capacityUsd === null && w.reset && w.reset > now">满额待估算</small>
                   <small v-if="w?.lowSample">样本偏少</small>
                 </td>
                 <td v-for="(w, index) in windows(a)" :key="'reset' + index">

@@ -25,6 +25,13 @@ fn fixture(method: &str, input: &[u8], now: i64) -> Value {
             }]}})
         }
         "host.data.quota.details" => {
+            let query: Value = serde_json::from_slice(input).unwrap();
+            if query["account_id"] == "empty" {
+                return json!({"schema_version":1,"account_id":"empty","observed_at_ms":now,"limit_reached":true,"windows":[
+                    {"key":"primary","group":"shortTerm","label":"5h","limit_id":"codex",
+                     "window_seconds":18000,"reset_at_ms":now+50000,"limit_reached":true}
+                ]});
+            }
             json!({"schema_version":1,"account_id":"a","observed_at_ms":now,"limit_reached":false,"windows":[
                 {"key":"primary","group":"shortTerm","label":"5h","limit_id":"codex",
                  "window_seconds":18000,"used_percent":25,"reset_at_ms":now+50000,"limit_reached":false},
@@ -94,6 +101,7 @@ async fn management_reads_history_without_upstream_refresh() {
             "api/settings",
             json!({"settings":{"groups":["g"],"ids":[],"plans":[],"status":"enabled","model":"","days":14,"interval":5,"auto":true},"version":null}),
         ),
+        (9, "api/quota", json!({"account_id":"empty"})),
     ] {
         let context = CallContext {
             request: None,
@@ -171,6 +179,10 @@ async fn management_reads_history_without_upstream_refresh() {
                         assert_eq!(data["hours"][0][2], 400);
                         assert_eq!(data["hours"][0][3], 0.25);
                         assert_eq!(data["short"]["capacityUsd"], 1.25);
+                        assert_eq!(data["short"]["sampleCost"], json!({"total":1,"missing":0}));
+                    } else if id == 9 {
+                        assert_eq!(data["short"]["remainingUsd"], 0.0);
+                        assert!(data["short"]["capacityUsd"].is_null());
                     } else if id == 7 {
                         assert_eq!(data["version"], 1);
                         assert_eq!(saved["value"]["days"], 14);

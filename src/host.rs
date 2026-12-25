@@ -1,3 +1,4 @@
+//! 通过宿主服务读取账号目录并保存插件配置和额度快照。
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -89,11 +90,32 @@ struct Group {
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     pub id: String,
-    name: String,
+    name: Option<String>,
+    #[serde(skip_serializing)]
+    email: Option<String>,
+    #[serde(skip_serializing)]
+    account_id: Option<String>,
     enabled: bool,
     pub plan_type: Option<String>,
     groups: Vec<Group>,
 }
+impl Account {
+    // 与宿主账号列表共用显示顺序，筛选和表格只接收最终选中的名称。
+    fn resolve_name(&mut self) {
+        let label = [
+            self.name.as_deref(),
+            self.email.as_deref(),
+            self.account_id.as_deref(),
+        ]
+        .into_iter()
+        .flatten()
+        .map(str::trim)
+        .find(|value| !value.is_empty())
+        .unwrap_or(&self.id);
+        self.name = Some(label.to_owned());
+    }
+}
+
 #[derive(Deserialize)]
 struct Page {
     items: Vec<Account>,
@@ -139,8 +161,9 @@ pub async fn accounts(host: &HostClient) -> Result<Directory, PluginFault> {
             return Err(invalid("读取宿主账号列表失败"));
         }
         let done = result.data.items.len() < 100;
-        for item in result.data.items {
+        for mut item in result.data.items {
             if seen.insert(item.id.clone()) {
+                item.resolve_name();
                 accounts.push(item);
             }
         }
@@ -154,4 +177,33 @@ pub async fn accounts(host: &HostClient) -> Result<Directory, PluginFault> {
         settings,
         version,
     })
+}
+
+#[test]
+fn account_label_uses_first_nonblank_identity() {
+    for (name, email, upstream, expected) in [
+        (
+            Some(" 名称 "),
+            Some("a@example.org"),
+            Some("upstream"),
+            "名称",
+        ),
+        (
+            Some(" "),
+            Some("a@example.org"),
+            Some("upstream"),
+            "a@example.org",
+        ),
+        (None, Some(" "), Some("upstream"), "upstream"),
+        (None, None, None, "local"),
+    ] {
+        let mut account: Account = serde_json::from_value(json!({
+            "id":"local","name":name,"email":email,"accountId":upstream,"enabled":true,"groups":[]
+        }))
+        .unwrap();
+        account.resolve_name();
+        let row = json!(account);
+        assert_eq!(row["name"], expected);
+        assert!(row.get("email").is_none() && row.get("accountId").is_none());
+    }
 }
