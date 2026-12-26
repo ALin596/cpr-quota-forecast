@@ -174,7 +174,7 @@ impl History {
     pub async fn report(
         &self,
         host: &HostClient,
-        quota: QuotaDetails,
+        quota: &QuotaDetails,
         now: i64,
         memory: &mut AccountMemory,
     ) -> Result<Value, PluginFault> {
@@ -184,7 +184,7 @@ impl History {
             "short": null,
             "week": null,
         });
-        for w in quota.windows {
+        for w in &quota.windows {
             // 专属模型桶与通用额度可能重叠，只汇总 Codex 账号级窗口
             if !w
                 .limit_id
@@ -283,7 +283,7 @@ impl History {
         }
         // 本期缺费时保留上一次完整估算，禁止把本期估算再混回同一周期的样本
         let previous = memory.baseline.filter(|old| {
-            old.reset <= cycle.observed
+            (old.observed < cycle.start && old.reset < cycle.reset)
                 || (old.reset == cycle.reset
                     && old.observed <= cycle.observed
                     && result.sample_cost.missing > 0)
@@ -317,8 +317,9 @@ impl History {
         let last = readings[..end].last()?;
         let reset = last.reset_at_ms?;
         let start = reset - (cycle.reset - cycle.start);
+        // 提前重置时旧窗口的预定到期时间仍在未来，按观测归属和重置顺序区分两期。
         if !same_plan(plan, last.plan_type.as_deref())
-            || reset > cycle.start
+            || reset >= cycle.reset
             || !(start..reset).contains(&last.observed_at_ms)
             || !(0.0..=100.0).contains(&last.used_percent)
         {
@@ -337,6 +338,57 @@ impl History {
         result
             .reliable()
             .then(|| Capacity::new(usd, prior, result.sampled_percent))
+    }
+
+    // 周窗汇总本期完整段，避免最后几笔高价请求主导下周满额。短窗只取最近三个完整段。
+    fn complete_sample(
+        &self,
+        anchors: &[(i64, f64)],
+        cycle: Cycle,
+    ) -> Option<(f64, f64, Coverage)> {
+        let &(last, _) = anchors.last()?;
+        let weekly = cycle.reset - cycle.start == 7 * DAY;
+        let mut progress = 0.;
+        let mut usd = 0.;
+        let mut total = 0;
+        let mut blocks = 0;
+        for pair in anchors.windows(2).rev() {
+            let (base, percent) = pair[0];
+            let (end, used) = pair[1];
+            let (amount, coverage) = self.sample_cost(base, percent, end);
+            // 缺费时连同该段对应的消耗比例一起剔除，保留其他独立区间。
+            let Some(amount) = amount.filter(|_| coverage.missing == 0) else {
+                continue;
+            };
+            usd += amount;
+            total += coverage.total;
+            progress += used - percent;
+            // 尾段只跟随最后一个有效配对，避免把缺费段之后的费用计入更早的样本。
+            if end == last && last < cycle.observed && cycle.used >= used {
+                let (tail, coverage) = self.sample_cost(last, used, cycle.observed);
+                if let Some(amount) = tail
+                    && coverage.missing == 0
+                {
+                    usd += amount;
+                    total += coverage.total;
+                    progress += cycle.used - used;
+                }
+            }
+            blocks += 1;
+            if blocks == 3 && !weekly {
+                break;
+            }
+        }
+        (progress >= FULL_PROGRESS).then_some((progress, usd, Coverage { total, missing: 0 }))
+    }
+
+    fn sample_cost(&self, base: i64, percent: f64, observed: i64) -> (Option<f64>, Coverage) {
+        // 首笔请求返回的额度可能仍为 0% 已用，其费用已计入随后的扣额，须保留这笔开销。
+        let first = self
+            .events
+            .partition_point(|e| e.0 < base || (e.0 == base && percent > 0.));
+        let end = self.events.partition_point(|e| e.0 <= observed);
+        summarize_cost(&self.events[first..end])
     }
 
     // 当前快照决定预测终点，之后完成的请求不能配到较早的扣额读数上
@@ -384,29 +436,31 @@ impl History {
             });
             return pending;
         }
-        let events = &self.events[left..right];
-        // 最近三个达到 5 个百分点的完整段加尾段，共用同一个分母
         let blocks = anchors.len().saturating_sub(1).min(3);
-        let (progress, amount) = if blocks > 0 {
-            let (base, percent) = anchors[anchors.len() - 1 - blocks];
-            let first = events.partition_point(|e| e.0 <= base);
-            let (amount, coverage) = summarize_cost(&events[first..]);
-            result.sample_cost = coverage;
-            (used - percent, amount)
-        } else if !interrupted && left > 0 {
-            // SDK 没有账号加入时间，仅周期前已有请求记录时允许从零累计
-            result.sample_cost = result.cycle_cost;
-            (used, result.used_usd)
-        } else {
-            result.reason = Some(if result.used_usd.is_none() {
-                "暂无可用美元费用"
-            } else if !anchors.is_empty() || used < MIN_PROGRESS {
-                "采样进度不足 5 个百分点"
+        let (progress, amount) =
+            if let Some((progress, usd, coverage)) = self.complete_sample(&anchors, cycle) {
+                result.sample_cost = coverage;
+                (progress, Some(usd))
+            } else if blocks > 0 {
+                // 可靠样本不足时保留原始区间的覆盖率，缺费估值只用于展示。
+                let (base, percent) = anchors[anchors.len() - 1 - blocks];
+                let (amount, coverage) = self.sample_cost(base, percent, observed);
+                result.sample_cost = coverage;
+                (used - percent, amount)
+            } else if !interrupted && left > 0 {
+                // SDK 没有账号加入时间，仅周期前已有请求记录时允许从零累计
+                result.sample_cost = result.cycle_cost;
+                (used, result.used_usd)
             } else {
-                "等待配对观测"
-            });
-            return pending;
-        };
+                result.reason = Some(if result.used_usd.is_none() {
+                    "暂无可用美元费用"
+                } else if !anchors.is_empty() || used < MIN_PROGRESS {
+                    "采样进度不足 5 个百分点"
+                } else {
+                    "等待配对观测"
+                });
+                return pending;
+            };
         result.sampled_percent = progress;
         let Some(usd) = amount else {
             result.reason = Some(if result.sample_cost.total == 0 {
@@ -627,6 +681,75 @@ mod tests {
             assert!((result.remaining_usd.unwrap() - balance).abs() < 1e-9);
             assert!(result.confirmed && result.reason.is_none());
         }
+    }
+
+    #[test]
+    fn early_reset_uses_the_previous_cycle_on_cold_start_and_from_memory() {
+        let data = history(&[(30, Some(20.)), (55, Some(3.)), (60, Some(4.))]);
+        let readings = [sample(10, 75.), sample(30, 95.)];
+        let mut memory = WindowMemory::default();
+        // 旧窗口原定 100 到期，实际在 50 重置，新一轮观测仍然早于 100。
+        for (observed, used, expected) in [(55, 3., 97.), (60, 7., 93.)] {
+            let mut result = Estimate::default();
+            let cycle = Cycle {
+                start: 50,
+                reset: 150,
+                observed,
+                used,
+            };
+            let available = if observed == 55 { &readings[..] } else { &[] };
+            data.calibrate(available, cycle, Some("plus"), &mut memory, &mut result);
+            assert_eq!(result.remaining_usd, Some(expected));
+            assert_eq!(result.used_usd, Some(used));
+            assert_eq!(
+                result.source,
+                Some(if used == 3. {
+                    Source::History
+                } else {
+                    Source::Blended
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn zero_percent_reading_includes_the_first_request_once() {
+        let data = history(&[(1, Some(1.5)), (2, Some(1.28)), (3, Some(0.14))]);
+        let result = estimate(&data, &[sample(1, 0.), sample(2, 9.)], 3, 17., "plus");
+        assert_eq!(result.sample_cost.total, 3);
+        assert!((result.capacity_usd.unwrap() - 292. / 17.).abs() < 1e-9);
+    }
+
+    #[test]
+    fn weekly_baseline_excludes_both_cost_and_progress_of_incomplete_segments() {
+        let data = history(&[
+            (2, Some(5.)),
+            (3, Some(5.)),
+            (4, None),
+            (5, Some(5.)),
+            (6, Some(9.)),
+            (7, None),
+            (8, Some(50.)),
+        ]);
+        let readings = (1..=7)
+            .map(|i| sample(i, 5. * i as f64))
+            .chain([sample(8, 35.)])
+            .collect::<Vec<_>>();
+        let cycle = Cycle {
+            start: 50,
+            reset: 50 + 7 * DAY,
+            observed: 51,
+            used: 0.,
+        };
+        let baseline = data
+            .previous_capacity(&readings, cycle, Some("plus"))
+            .unwrap();
+        assert_eq!(baseline.progress, 20.);
+        assert_eq!(baseline.usd, 120.);
+        assert!(
+            data.previous_capacity(&readings, cycle, Some("team"))
+                .is_none()
+        );
     }
 
     #[test]

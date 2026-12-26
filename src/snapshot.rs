@@ -126,14 +126,9 @@ impl Forecast {
             return Ok(());
         }
         let accounts = host::accounts(host).await?;
-        let now = now_ms();
-        let mut snapshot = Snapshot {
-            view: cache.sync(host, now, rebuild).await?,
-            memory: HashMap::with_capacity(accounts.len()),
-        };
-        let mut rows = Vec::with_capacity(accounts.len());
+        // 先收齐宿主已有的额度读数，再确定费用扫描截止时间。全量扫描期间新到的读数留给下一轮。
+        let mut observations = Vec::with_capacity(accounts.len());
         for batch in accounts.chunks(4) {
-            self.published.write().unwrap().progress = Some((rows.len(), accounts.len()));
             let read = async |index: usize| {
                 let Some(account) = batch.get(index) else {
                     return Ok(None);
@@ -143,6 +138,23 @@ impl Forecast {
                         account_id: account.id.clone(),
                     })
                     .await?;
+                Ok::<_, PluginFault>(Some((account, quota)))
+            };
+            let (a, b, c, d) = tokio::try_join!(read(0), read(1), read(2), read(3))?;
+            observations.extend([a, b, c, d].into_iter().flatten());
+        }
+        let now = now_ms();
+        let mut snapshot = Snapshot {
+            view: cache.sync(host, now, rebuild).await?,
+            memory: HashMap::with_capacity(accounts.len()),
+        };
+        let mut rows = Vec::with_capacity(accounts.len());
+        for batch in observations.chunks(4) {
+            self.published.write().unwrap().progress = Some((rows.len(), accounts.len()));
+            let read = async |index: usize| {
+                let Some((account, quota)) = batch.get(index) else {
+                    return Ok(None);
+                };
                 let history = cache.account(&account.id);
                 let mut memory = AccountMemory::for_plan(
                     self.published

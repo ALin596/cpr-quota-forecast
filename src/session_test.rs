@@ -7,7 +7,7 @@ use gateway_plugin_sdk::{
 use serde_json::{Value, json};
 use std::time::Duration;
 
-fn fixture(method: &str, input: &[u8], now: i64, scans: usize) -> Value {
+fn fixture(method: &str, input: &[u8], now: i64, round: usize) -> Value {
     match method {
         "host.usage.records.scan" => {
             json!({"batch":{"observation":{"generated_at_ms":now},"complete":true,"items":[{
@@ -33,7 +33,7 @@ fn fixture(method: &str, input: &[u8], now: i64, scans: usize) -> Value {
                 ]});
             }
             // 短窗已重置，周窗仍处于原周期。重启后只返回新的百分比
-            let short_used = if scans == 4 { 3 } else { 0 };
+            let short_used = if round == 4 { 3 } else { 0 };
             json!({"schema_version":1,"account_id":"a","observed_at_ms":now,"limit_reached":false,"windows":[
                 {"key":"primary","group":"shortTerm","label":"5h","limit_id":"codex",
                  "window_seconds":18000,"used_percent":short_used,"reset_at_ms":now-500+18_000_000,"limit_reached":false},
@@ -48,7 +48,7 @@ fn fixture(method: &str, input: &[u8], now: i64, scans: usize) -> Value {
             }
             assert_eq!(query["cursor"], "next");
             let (base, reset) = if query["window_key"] == "primary" {
-                if scans > 1 {
+                if round > 1 {
                     // 宿主清理上期样本后，重建和重启仍应能从已发布的快照继承容量
                     return json!({"schema_version":1,"samples":[]});
                 }
@@ -108,8 +108,9 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
         .unwrap()
         .as_millis() as i64;
     let mut saved = std::collections::HashMap::<String, Value>::new();
-    let mut scans = 0;
+    let mut round = 0;
     let mut body_sent = false;
+    let mut details = 0;
     let mut published = Value::Null;
     for (id, path, body) in [
         (1, "maintenance", json!({})),
@@ -208,7 +209,9 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                         payload: if eof {
                             vec![]
                         } else {
-                            let name = if scans == 3 {
+                            details = 0;
+                            round += 1;
+                            let name = if round == 4 {
                                 "新账号名称"
                             } else {
                                 "账号"
@@ -238,7 +241,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                         .map(|record| record["version"].as_u64().unwrap());
                     assert_eq!(params["expected_version"], json!(previous));
                     // 分片已保存，切换索引时模拟宿主写入失败。
-                    if scans == 4 && key == "snapshot" {
+                    if round == 4 && key == "snapshot" {
                         Frame::control(Message::Result {
                             id,
                             result: json!({}),
@@ -264,12 +267,15 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                     })
                 }
                 Message::Callback { id, method, .. } => {
-                    if method == "host.usage.records.scan" {
-                        scans += 1;
+                    if method == "host.data.quota.details" {
+                        details += 1;
                     }
-                    let mut value = fixture(&method, &frame.payload, now, scans);
+                    if method == "host.usage.records.scan" {
+                        assert_eq!(details, 2, "费用扫描前应已获得所有账号的额度观测");
+                    }
+                    let mut value = fixture(&method, &frame.payload, now, round);
                     // 第二轮让一个账号返回无效数据，验证整个已发布版本不变。
-                    if scans == 2
+                    if round == 2
                         && method == "host.data.quota.details"
                         && value["account_id"] == "empty"
                     {
@@ -286,7 +292,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                 Message::Result { result, .. } => {
                     if path == "maintenance" {
                         assert_eq!(
-                            scans,
+                            round,
                             match id {
                                 15 => 3,
                                 21 => 4,
@@ -326,7 +332,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                             assert!(data["error"].is_string());
                         }
                         13 => {
-                            assert_eq!(scans, 3);
+                            assert_eq!(round, 3);
                             assert_eq!(
                                 data["snapshot"]["accounts"][0]["short"]["remainingUsd"],
                                 1.25
