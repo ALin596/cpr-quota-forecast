@@ -7,7 +7,7 @@ use gateway_plugin_sdk::{
 use serde_json::{Value, json};
 use std::time::Duration;
 
-fn fixture(method: &str, input: &[u8], now: i64) -> Value {
+fn fixture(method: &str, input: &[u8], now: i64, scans: usize) -> Value {
     match method {
         "host.usage.records.scan" => {
             json!({"batch":{"observation":{"generated_at_ms":now},"complete":true,"items":[{
@@ -32,9 +32,11 @@ fn fixture(method: &str, input: &[u8], now: i64) -> Value {
                      "window_seconds":18000,"reset_at_ms":now+50000,"limit_reached":true}
                 ]});
             }
+            // 短窗已重置，周窗仍处于原周期。重启后只返回新的百分比
+            let short_used = if scans == 4 { 3 } else { 0 };
             json!({"schema_version":1,"account_id":"a","observed_at_ms":now,"limit_reached":false,"windows":[
                 {"key":"primary","group":"shortTerm","label":"5h","limit_id":"codex",
-                 "window_seconds":18000,"used_percent":25,"reset_at_ms":now+50000,"limit_reached":false},
+                 "window_seconds":18000,"used_percent":short_used,"reset_at_ms":now-500+18_000_000,"limit_reached":false},
                 {"key":"secondary","group":"shortTerm","label":"周","limit_id":"codex",
                  "window_seconds":604800,"used_percent":25,"reset_at_ms":now+60000,"limit_reached":false}
             ]})
@@ -45,14 +47,19 @@ fn fixture(method: &str, input: &[u8], now: i64) -> Value {
                 return json!({"schema_version":1,"samples":[],"next_cursor":"next"});
             }
             assert_eq!(query["cursor"], "next");
-            let base = if query["window_key"] == "primary" {
-                5
+            let (base, reset) = if query["window_key"] == "primary" {
+                if scans > 1 {
+                    // 宿主清理上期样本后，重建和重启仍应能从已发布的快照继承容量
+                    return json!({"schema_version":1,"samples":[]});
+                }
+                assert!(query["start_ms"].as_i64().unwrap() <= now - 3000);
+                (5, now - 500)
             } else {
-                20
+                (20, now + 60000)
             };
             json!({"schema_version":1,"samples":[
-                {"observed_at_ms":now-1000,"used_percent":25,"reset_at_ms":now+50000},
-                {"observed_at_ms":now-3000,"used_percent":base,"reset_at_ms":now+50000}
+                {"observed_at_ms":now-1000,"used_percent":25,"reset_at_ms":reset,"plan_type":"plus"},
+                {"observed_at_ms":now-3000,"used_percent":base,"reset_at_ms":reset,"plan_type":"plus"}
             ]})
         }
         _ => panic!("常规同步出现额外回调 {method}"),
@@ -111,7 +118,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
         (
             7,
             "api/settings",
-            json!({"settings":{"groups":["g"],"ids":[],"plans":[],"status":"enabled","model":"","days":14,"interval":0,"auto":true},"version":null}),
+            json!({"settings":{"groups":["g"],"ids":[],"plans":[],"status":"enabled","model":"","days":14,"interval":0},"version":null}),
         ),
         (9, "api/sync", json!({})),
         (11, "api/snapshot", json!({})),
@@ -208,7 +215,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                             };
                             serde_json::to_vec(&json!({
                                 "code": 200, "data": {"items": [
-                                    {"id":"a","name":name,"enabled":true,"groups":[]},
+                                    {"id":"a","name":name,"planType":"plus","enabled":true,"groups":[]},
                                     {"id":"empty","enabled":true,"groups":[]}
                                 ]}
                             }))
@@ -260,7 +267,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                     if method == "host.usage.records.scan" {
                         scans += 1;
                     }
-                    let mut value = fixture(&method, &frame.payload, now);
+                    let mut value = fixture(&method, &frame.payload, now, scans);
                     // 第二轮让一个账号返回无效数据，验证整个已发布版本不变。
                     if scans == 2
                         && method == "host.data.quota.details"
@@ -301,8 +308,10 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                             assert_eq!(row["hours"][0][2], 400);
                             assert_eq!(row["hours"][0][3], 0.25);
                             assert_eq!(row["short"]["capacityUsd"], 1.25);
-                            assert_eq!(row["short"]["sampleCost"], json!({"total":1,"missing":0}));
-                            assert_eq!(row["short"]["remainingUsd"], 0.9375);
+                            assert_eq!(row["short"]["source"], "history");
+                            assert_eq!(row["week"]["sampleCost"], json!({"total":1,"missing":0}));
+                            assert_eq!(row["short"]["remainingUsd"], 1.25);
+                            assert!(row["short"]["usedUsd"].is_null());
                             assert_eq!(row["week"]["remainingUsd"], 3.75);
                             assert_eq!(row["week"]["capacityUsd"], 5.0);
                             assert_eq!(published["accounts"][1]["short"]["remainingUsd"], 0.0);
@@ -318,11 +327,19 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                         }
                         13 => {
                             assert_eq!(scans, 3);
+                            assert_eq!(
+                                data["snapshot"]["accounts"][0]["short"]["remainingUsd"],
+                                1.25
+                            );
                             assert!(data["error"].is_null());
                             published = data["snapshot"].clone();
                         }
                         19 => {
                             assert!(data["warning"].is_string());
+                            assert_eq!(
+                                data["snapshot"]["accounts"][0]["short"]["remainingUsd"],
+                                1.2125
+                            );
                             assert_eq!(data["snapshot"]["accounts"][0]["name"], "新账号名称");
                         }
                         17 | 23 => {

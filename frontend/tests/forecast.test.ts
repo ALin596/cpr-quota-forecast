@@ -9,7 +9,7 @@ const day = HOUR * 24
 function account(short: number, week: number, load: number): Account {
   const window = (capacityUsd: number, hours: number) => ({
     used: 0, reset: now + hours * HOUR, capacityUsd, remainingUsd: capacityUsd,
-    usedUsd: 0, sampledPercent: 15, lowSample: false, reason: null,
+    source: 'current' as const, usedUsd: 0, sampledPercent: 15, lowSample: false, reason: null,
     cycleCost: { total: 3, missing: 0 }, sampleCost: { total: 3, missing: 0 }, confirmed: false,
   })
   return {
@@ -149,4 +149,24 @@ test('上游耗尽但满额未知时可显示零余额，过期后失效，未�
   const expired = forecast([a], ids, now, 28, '')
   assert.equal(expired.exhausted, 0)
   assert.equal(expired.weekCount, 0)
+})
+
+test('历史满额和校准结果参与双窗口模拟，参考历史的账号只统计一次', () => {
+  const a = account(100, 150, 1)
+  a.short!.source = 'history'
+  Object.assign(a.week!, { source: 'blended', used: 7, remainingUsd: 139.5 })
+  const b = account(10, 15, 0)
+  b.id = 'b'
+  const result = forecast([a, b], new Set(['a', 'b']), now, 28, '')
+  assert.equal(result.count, 2)
+  assert.equal(result.historyCount, 1)
+  assert.equal(result.current, 110)
+  assert.equal(result.weekly, 154.5)
+  assert.equal(result.points[4].available, 110)
+  assert.equal(result.points[4].weekly, 149.5)
+  assert.equal(forecast([a, b], new Set(['b']), now, 28, '').historyCount, 0)
+  a.short!.reset = now
+  const expired = forecast([a, b], new Set(['a', 'b']), now, 28, '')
+  assert.equal(expired.historyCount, 0)
+  assert.equal(expired.weekly, 154.5)
 })

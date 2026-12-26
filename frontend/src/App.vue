@@ -107,6 +107,7 @@ const lowest = computed(() =>
 const expired = (a: Account) => [a.short, a.week].some((w) => w?.reset && w.reset <= now.value)
 const expiredList = computed(() => selected.value.filter(expired))
 const remaining = (w: WindowData | null) => (w?.used == null ? null : Math.max(0, 100 - w.used))
+const sourceLabels = { history: '历史估算', blended: '校准中', current: '本期估算' }
 const windows = (a: Account) => [a.short, a.week]
 const units = (n: number, base: number, known: boolean) => {
   if (!known) return '—'
@@ -343,7 +344,10 @@ onUnmounted(() => {
         <article>
           <div><Activity :size="17" />当前可用</div>
           <strong>{{ units(result.current, result.capacity, result.count + result.exhausted > 0) }}</strong
-          ><small>可模拟 {{ result.count }} / {{ selected.length }} 个账号</small>
+          ><small>
+            可模拟 {{ result.count }} / {{ selected.length }} 个账号
+            <span v-if="result.historyCount"> · {{ result.historyCount }} 个参考历史满额</span>
+          </small>
         </article>
         <article>
           <div><CalendarDays :size="17" />周剩余额度</div>
@@ -453,11 +457,14 @@ onUnmounted(() => {
                 <!-- 同一账号的两个窗口独立显示，过期或缺失的窗口仅影响对应列与合计资格。 -->
                 <td v-for="(w, index) in windows(a)" :key="'usd' + index">
                   <b>{{ showWindow(a, index) }}</b>
+                  <small v-if="w?.source">
+                    {{ sourceLabels[w.source] }}<template v-if="w.source === 'blended'"> · 已采样 {{ w.sampledPercent.toFixed(1) }}%</template>
+                    <template v-if="w.lowSample"> · 样本偏少</template>
+                  </small>
                   <small v-if="w?.usedUsd != null">本期已记 {{ money(w.usedUsd) }}</small>
                   <small v-if="w?.cycleCost.missing">本期费用{{ coverageText(w.cycleCost) }}</small>
                   <small v-if="w?.sampleCost.missing" class="risk">预测样本{{ coverageText(w.sampleCost) }}</small>
                   <small v-if="w?.remainingUsd === 0 && w.capacityUsd === null && w.reset && w.reset > now">满额待估算</small>
-                  <small v-if="w?.lowSample">样本偏少</small>
                 </td>
                 <td v-for="(w, index) in windows(a)" :key="'reset' + index">
                   <div v-if="remaining(w) !== null" class="bar">
@@ -472,7 +479,7 @@ onUnmounted(() => {
           </table>
           <div v-if="!selected.length" class="empty">当前范围内没有账号</div>
         </div>
-        <div class="foot">双窗口按较小余额计入供给，单窗口按实际余额计入。金额按 CPR 记录的美元费用估算，样本偏少或费用缺失时误差可能较大。</div>
+        <div class="foot">双窗口按较小余额计入供给。重置后优先沿用历史满额，本期有效采样从 5 到 10 个百分点逐步校准。费用缺失时估算可能偏低</div>
       </section>
     </template>
   </main>

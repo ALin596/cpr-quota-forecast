@@ -13,6 +13,7 @@ export interface WindowData {
   usedUsd: number | null
   remainingUsd: number | null
   capacityUsd: number | null
+  source: 'history' | 'blended' | 'current' | null
   sampledPercent: number
   lowSample: boolean
   cycleCost: Coverage
@@ -234,6 +235,7 @@ export function forecast(
 ) {
   const wallets: Wallet[] = []
   const weeks: Bucket[] = []
+  let historyCount = 0
   let exhausted = 0
   let exhaustedWeeks = 0
   const { totals, missingHours, todayTokens } = aggregate(accounts, model, now, days)
@@ -250,6 +252,10 @@ export function forecast(
       // 任一窗口耗尽即可确认当前不可用，未取得满额估值时不能模拟下一次恢复。
       if (empty(a.short) || empty(a.week)) exhausted++
       continue
+    }
+    // 校准中的窗口仍使用历史满额，双窗共用同一账号只计一次
+    if ([a.short, a.week].some((w) => w?.source === 'history' || w?.source === 'blended')) {
+      historyCount++
     }
     entry.weight = a.hours.reduce((sum, [time, name, , usd]) => {
       if ((days && time < now - days * DAY) || (model && model !== name)) return sum
@@ -279,6 +285,7 @@ export function forecast(
     exhaustedWeeks,
     simulatedWeeklyCapacity,
     count: wallets.length,
+    historyCount,
     points,
     demand,
     wape: backtest(totals, now, days),

@@ -1,6 +1,10 @@
 //! 后台维护和手动同步串行写入，页面只读取已完成的整轮预测数据
-use crate::{history::Cache, host};
+use crate::{
+    history::{AccountMemory, Cache},
+    host,
+};
 use gateway_plugin_sdk::{PluginFault, call::data::QuotaFactsQuery, client::HostClient};
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     collections::HashMap,
@@ -23,9 +27,18 @@ pub struct Forecast {
     published: RwLock<Published>,
 }
 
+// 快照索引只在全部分片写入后切换，页面和下轮校准基准始终属于同一轮
+const SNAPSHOT_FORMAT: u64 = 5;
+
+#[derive(Default, Serialize, Deserialize)]
+struct Snapshot {
+    view: Value,
+    memory: HashMap<String, AccountMemory>,
+}
+
 #[derive(Default)]
 struct Published {
-    snapshot: Value,
+    snapshot: Snapshot,
     error: Option<String>,
     warning: Option<String>,
     last_run: i64,
@@ -50,8 +63,8 @@ impl Forecast {
             "error": current.error,
             "warning": current.warning
         });
-        if since != current.snapshot["now"].as_i64() {
-            response["snapshot"] = current.snapshot.clone();
+        if since != current.snapshot.view["now"].as_i64() {
+            response["snapshot"] = current.snapshot.view.clone();
         }
         response
     }
@@ -98,36 +111,26 @@ impl Forecast {
         let started = Instant::now();
         let (head, version) = host::read(host, "snapshot").await?;
         let cold = !self.published.read().unwrap().restored;
-        if cold && version.is_some() && !rebuild {
-            let restored = restore(host, &head).await?;
+        if cold {
+            // 旧快照没有独立的容量基准，第一次同步从宿主留存的观测重新计算
+            let restored = if head["format"] == SNAPSHOT_FORMAT {
+                restore(host, &head).await?
+            } else {
+                Snapshot::default()
+            };
             let mut state = self.published.write().unwrap();
             state.snapshot = restored;
             state.restored = true;
-            if restore_only {
-                return Ok(());
-            }
+        }
+        if restore_only {
+            return Ok(());
         }
         let accounts = host::accounts(host).await?;
-        if cold && version.is_none() && !rebuild {
-            let restored = legacy(host, &accounts).await?;
-            let mut state = self.published.write().unwrap();
-            state.snapshot = restored;
-            state.restored = true;
-            if restore_only {
-                return Ok(());
-            }
-        }
         let now = now_ms();
-        let previous = self.previous_windows();
-        for account in &accounts {
-            let prior = cache
-                .plans
-                .insert(account.id.clone(), account.plan_type.clone());
-            if prior.is_some_and(|plan| plan != account.plan_type) {
-                cache.invalidate(&account.id);
-            }
-        }
-        let mut snapshot = cache.sync(host, now, rebuild).await?;
+        let mut snapshot = Snapshot {
+            view: cache.sync(host, now, rebuild).await?,
+            memory: HashMap::with_capacity(accounts.len()),
+        };
         let mut rows = Vec::with_capacity(accounts.len());
         for batch in accounts.chunks(4) {
             self.published.write().unwrap().progress = Some((rows.len(), accounts.len()));
@@ -141,28 +144,34 @@ impl Forecast {
                     })
                     .await?;
                 let history = cache.account(&account.id);
-                let mut row = history.report(host, quota, now).await?;
+                let mut memory = AccountMemory::for_plan(
+                    self.published
+                        .read()
+                        .unwrap()
+                        .snapshot
+                        .memory
+                        .get(&account.id),
+                    account.plan_type.as_deref(),
+                );
+                let mut row = history.report(host, quota, now, &mut memory).await?;
                 row.as_object_mut()
                     .unwrap()
                     .extend(json!(account).as_object().unwrap().clone());
-                // 同一套餐已见过的窗口暂时缺失时，不能按单窗口放大余额。
-                let old = previous.get(&(account.id.clone(), account.plan_type.clone()));
-                for (i, key) in ["short", "week"].iter().enumerate() {
-                    row[format!("{key}Expected")] =
-                        json!(!row[*key].is_null() || old.is_some_and(|flags| flags[i]));
-                }
-                Ok::<_, PluginFault>(Some(row))
+                Ok::<_, PluginFault>(Some((account.id.clone(), row, memory)))
             };
             let (a, b, c, d) = tokio::try_join!(read(0), read(1), read(2), read(3))?;
-            rows.extend([a, b, c, d].into_iter().flatten());
+            for (id, row, memory) in [a, b, c, d].into_iter().flatten() {
+                snapshot.memory.insert(id, memory);
+                rows.push(row);
+            }
         }
-        snapshot["accounts"] = Value::Array(rows);
+        snapshot.view["accounts"] = Value::Array(rows);
         let warning = persist(host, &snapshot, &head, version)
             .await
             .err()
             .map(|e| e.message);
         let fields = json!({
-            "records": snapshot["records"],
+            "records": snapshot.view["records"],
             "elapsed_ms": started.elapsed().as_millis(),
             "as_of_ms": now,
             "persisted": warning.is_none()
@@ -184,36 +193,17 @@ impl Forecast {
         .map_err(|e| e.into_plugin_fault())?;
         Ok(())
     }
-
-    fn previous_windows(&self) -> HashMap<(String, Option<String>), [bool; 2]> {
-        let state = self.published.read().unwrap();
-        let mut windows = HashMap::new();
-        if let Some(rows) = state.snapshot["accounts"].as_array() {
-            for row in rows {
-                let key = (
-                    row["id"].as_str().unwrap().to_owned(),
-                    row["planType"].as_str().map(str::to_owned),
-                );
-                windows.insert(
-                    key,
-                    ["short", "week"]
-                        .map(|w| !row[w].is_null() || row[format!("{w}Expected")] == true),
-                );
-            }
-        }
-        windows
-    }
 }
 
 // 两组分片交替写入。所有分片成功后再切换索引，中途退出仍能读取上一轮。
 async fn persist(
     host: &HostClient,
-    snapshot: &Value,
+    snapshot: &Snapshot,
     head: &Value,
     version: Option<u64>,
 ) -> Result<(), PluginFault> {
     let slot = u8::from(head["slot"] != 1);
-    let encoded = snapshot.to_string();
+    let encoded = serde_json::to_string(snapshot).map_err(|_| host::invalid("预测快照编码失败"))?;
     let mut rest = encoded.as_str();
     let mut count = 0;
     while !rest.is_empty() {
@@ -228,14 +218,14 @@ async fn persist(
     host::save(
         host,
         "snapshot",
-        json!({"slot":slot,"count":count,"now":snapshot["now"]}),
+        json!({"format":SNAPSHOT_FORMAT,"slot":slot,"count":count,"now":snapshot.view["now"]}),
         version,
     )
     .await?;
     Ok(())
 }
 
-async fn restore(host: &HostClient, head: &Value) -> Result<Value, PluginFault> {
+async fn restore(host: &HostClient, head: &Value) -> Result<Snapshot, PluginFault> {
     let slot = &head["slot"];
     let mut encoded = String::new();
     for index in 0..head["count"]
@@ -250,31 +240,4 @@ async fn restore(host: &HostClient, head: &Value) -> Result<Value, PluginFault> 
         );
     }
     serde_json::from_str(&encoded).map_err(|_| host::invalid("快照内容无效"))
-}
-
-// 旧版逐账号写入，仅在全部账号属于同一轮、套餐也一致时恢复预测。
-async fn legacy(host: &HostClient, accounts: &[host::Account]) -> Result<Value, PluginFault> {
-    let mut rows = Vec::new();
-    let mut now = None;
-    for account in accounts {
-        let (mut row, _) = host::read(host, &format!("account-{}", account.id)).await?;
-        let Some(at) = row["asOf"].as_i64() else {
-            return Ok(Value::Null);
-        };
-        if row["schema"] != 4
-            || row["plan"] != json!(account.plan_type)
-            || now.is_some_and(|t| t != at)
-        {
-            return Ok(Value::Null);
-        }
-        now = Some(at);
-        row.as_object_mut()
-            .unwrap()
-            .extend(json!(account).as_object().unwrap().clone());
-        rows.push(row);
-    }
-    Ok(match now {
-        Some(at) => json!({"now":at,"accounts":rows}),
-        None => Value::Null,
-    })
 }

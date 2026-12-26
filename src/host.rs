@@ -60,8 +60,6 @@ struct Settings {
     model: String,
     days: u16,
     interval: u16,
-    #[serde(default, skip_serializing, rename = "auto")]
-    _legacy_auto: bool,
 }
 #[derive(Deserialize)]
 struct Update {
