@@ -343,6 +343,7 @@ td:nth-child(6) progress::-webkit-progress-value {
 
 nav {
   display: flex;
+  flex-wrap: wrap;
   gap: 4px;
   border-bottom: 1px solid var(--line);
 }

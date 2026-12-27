@@ -9,10 +9,11 @@ import {
   ChartNoAxesCombined,
   TriangleAlert,
 } from 'lucide-vue-next'
-import { forecast, type Account, type Coverage, type WindowData } from './forecast'
+import { usePrediction, type Account, type Coverage, type WindowData } from './forecast'
 import { stamp, compact, money } from './format'
 import {
   loadSnapshot,
+  loadForecast,
   type Action,
   refreshQuota,
   saveSettings,
@@ -28,7 +29,7 @@ const snapshot = shallowRef<Snapshot>()
 const accounts = computed(() => snapshot.value?.accounts ?? [])
 const now = computed(() => snapshot.value?.now ?? 0)
 const tabs = ['预测概览', '参数配置'] as const
-const sections = ['基础配置', '账号监控', '消息推送'] as const
+const sections = ['基础配置', '账号监控', '消息推送', '额度预警'] as const
 const section = ref<(typeof sections)[number]>('基础配置')
 const tab = ref<(typeof tabs)[number]>('预测概览')
 const settings = ref<Settings>({
@@ -46,6 +47,7 @@ const initialized = ref(false)
 const running = ref(false)
 const progress = ref('')
 const syncError = ref('')
+const alertError = ref('')
 let reading = false
 let requestId = 0
 const percent = ref(false)
@@ -92,31 +94,22 @@ const plans = computed(() =>
 const models = computed(() =>
   Array.from(new Set(accounts.value.flatMap((a) => a.hours.map((h) => h[1])))).sort(),
 )
-const selected = computed(() => {
-  const { groups, ids, plans, status } = settings.value
-  return accounts.value.filter(
-    (a) =>
-      (!status || a.enabled === (status === 'enabled')) &&
-      (!ids.length || ids.includes(a.id)) &&
-      (!plans.length || plans.includes(a.planType || '未知')) &&
-      (!groups.length ||
-        (a.groups.length ? a.groups.some((g) => groups.includes(g.id)) : groups.includes(''))),
-  )
-})
 // 配置输入框清空时暂停使用非法天数，避免把未完成的输入误当成全部历史。
 const validDays = computed(
   () => Number.isInteger(settings.value.days) && settings.value.days >= 0 && settings.value.days <= 3650,
 )
-const result = computed(() =>
-  forecast(
-    accounts.value,
-    new Set(selected.value.map((a) => a.id)),
-    now.value,
-    validDays.value ? settings.value.days : defaults.value.days,
-    settings.value.model,
-  ),
+const filter = computed(() => ({
+  ...settings.value,
+  days: validDays.value ? settings.value.days : defaults.value.days,
+}))
+const { result, failure: forecastError, retry } = usePrediction(
+  now, filter, loadForecast, () => void sync('snapshot'),
 )
-const points = computed(() => result.value.points)
+const selected = computed(() => {
+  const ids = new Set(result.value?.selectedIds)
+  return accounts.value.filter(a => ids.has(a.id))
+})
+const points = computed(() => result.value?.points ?? [])
 // 切换页面、选择变化或同步替换账号后，旧的上游查询确认不再适用。
 watch([selected, tab], () => {
   confirmation.value = []
@@ -164,6 +157,7 @@ async function sync(action: Action = 'sync') {
       initialized.value = true
     }
     running.value = data.running
+    alertError.value = data.alertError || ''
     progress.value = data.progress ? data.progress.join(' / ') : ''
     syncError.value = data.error
       ? '同步失败 · ' + data.error
@@ -281,6 +275,7 @@ onUnmounted(() => {
     </header>
     <div v-if="error" class="notice warn" role="alert">{{ error }}</div>
     <div v-if="syncError" class="notice warn" role="alert">{{ syncError }}</div>
+    <div v-if="alertError" class="notice warn" role="alert">额度预警检查失败 · {{ alertError }}</div>
     <div v-if="report" class="notice" role="status">
       {{ report }}<button @click="report = ''">关闭</button>
     </div>
@@ -293,7 +288,7 @@ onUnmounted(() => {
       <div class="heading">
         <h2>
           {{ tab === '参数配置' ? '默认统计范围' : '额度范围' }}
-          <small>已选 {{ selected.length }} / {{ accounts.length }} 个账号</small>
+          <small v-if="result">已选 {{ selected.length }} / {{ accounts.length }} 个账号</small>
         </h2>
         <button @click="settings = { ...defaults }">恢复默认配置</button>
       </div>
@@ -336,6 +331,8 @@ onUnmounted(() => {
       :accounts="choices"
       :plans="plans"
       :groups="groupOptions"
+      :defaults="defaults"
+      :snapshot-time="now"
     />
     <template v-else-if="tab === '参数配置'">
       <section class="panel">
@@ -374,6 +371,10 @@ onUnmounted(() => {
         ? '正在准备完整预测数据'
         : '暂无完整快照，请同步数据') }}
     </div>
+    <div v-else-if="forecastError" class="notice warn" role="alert">
+      预测失败 · {{ forecastError }}<button @click="retry">重新计算</button>
+    </div>
+    <div v-else-if="!result" class="empty" role="status">正在计算预测</div>
     <template v-else>
       <section class="metrics">
         <article>

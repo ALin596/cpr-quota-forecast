@@ -1,10 +1,34 @@
 import { request } from '../request'
 import type { Account } from '../../forecast'
 
-export type EventType = 'abnormal' | 'recovery' | 'batch'
+export type EventType = 'abnormal' | 'recovery' | 'batch' | 'quotaLow' | 'quotaRecovery'
 export type Channel = 'serverChan' | 'webhook'
 export type Message = { title: string; content: string }
 export type Templates = Record<EventType, Message>
+interface AlertRule {
+  enabled: boolean
+  threshold: number
+}
+export interface AlertRules {
+  current: AlertRule
+  future: AlertRule
+  hours: number
+  recovery: boolean
+}
+interface Reading {
+  amount: number | null
+  low: boolean
+}
+export interface AlertReport {
+  checked: number
+  hours: number
+  currentEnabled: boolean
+  futureEnabled: boolean
+  current: Reading
+  future: Reading
+  sending: boolean
+  results: Delivery[]
+}
 export interface MonitorSettings {
   enabled: boolean
   interval: number
@@ -15,6 +39,7 @@ export interface MonitorSettings {
   serverChan: boolean
   webhook: boolean
   templates: Templates
+  alerts: AlertRules
   started: number
 }
 export interface MonitorConfig {
@@ -39,6 +64,7 @@ export interface Delivery {
   message: string
 }
 export interface Report {
+  alerts: AlertReport | null
   checked: number
   total: number
   available: number

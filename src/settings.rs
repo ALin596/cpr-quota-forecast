@@ -28,6 +28,7 @@ pub struct Settings {
     pub server_chan: bool,
     pub webhook: bool,
     pub templates: Templates,
+    pub alerts: crate::alerts::Rules,
     pub started: i64,
 }
 
@@ -51,6 +52,7 @@ impl Default for Settings {
             server_chan: false,
             webhook: false,
             templates: Templates::default(),
+            alerts: crate::alerts::Rules::default(),
             started: 0,
         }
     }
@@ -118,13 +120,14 @@ async fn instance(host: &HostClient, id: &str) -> Result<Instance, PluginFault> 
 
 impl Config {
     pub fn read(config: &Value) -> Result<Self, PluginFault> {
-        let settings = config
+        let settings: Settings = config
             .get("monitor")
             .cloned()
             .map(serde_json::from_value)
             .transpose()
             .map_err(|_| invalid("监控配置格式错误"))?
             .unwrap_or_default();
+        settings.alerts.validate()?;
         let secrets = Secrets {
             send_key: config["sendKey"].as_str().map(String::from),
             webhook: config["webhook"]
@@ -182,13 +185,14 @@ impl Config {
         if !matches!(settings.interval, 1 | 5 | 10 | 15 | 30 | 60) {
             return Err(invalid("请选择检查间隔"));
         }
-        if settings.enabled
-            && (settings.channels().next().is_none()
-                || !settings.events.iter().any(|e| e != "recovery"))
-        {
-            return Err(invalid("开启监控需要选择异常事件和推送渠道"));
+        settings.alerts.prepare(&self.settings.alerts)?;
+        if (settings.enabled || settings.alerts.enabled()) && settings.channels().next().is_none() {
+            return Err(invalid("请在消息推送中启用至少一个渠道"));
         }
-        for event in ["abnormal", "batch", "recovery"] {
+        if settings.enabled && !settings.events.iter().any(|e| e != "recovery") {
+            return Err(invalid("开启账号监控需要选择异常事件"));
+        }
+        for event in ["abnormal", "batch", "recovery", "quotaLow", "quotaRecovery"] {
             let vars = settings.templates.sample(event)?;
             for channel in settings.channels() {
                 self.secrets.request(channel, &vars)?;

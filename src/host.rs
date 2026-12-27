@@ -50,16 +50,39 @@ pub async fn save(
     Ok(state.version)
 }
 
-#[derive(Deserialize, Serialize)]
+#[derive(Deserialize, Serialize, PartialEq)]
 #[serde(deny_unknown_fields)]
-struct Settings {
-    groups: Vec<String>,
-    ids: Vec<String>,
-    plans: Vec<String>,
-    status: String,
-    model: String,
-    days: u16,
-    interval: u16,
+pub struct Settings {
+    #[serde(flatten)]
+    pub scope: crate::settings::Scope,
+    pub status: String,
+    pub model: String,
+    pub days: u16,
+    pub interval: u16,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            scope: crate::settings::Scope::default(),
+            status: "enabled".into(),
+            model: String::new(),
+            days: 28,
+            interval: 5,
+        }
+    }
+}
+
+impl Settings {
+    pub fn validate(&self) -> Result<(), PluginFault> {
+        if !matches!(self.status.as_str(), "" | "enabled" | "disabled")
+            || !matches!(self.interval, 0 | 1 | 5 | 10 | 15 | 30 | 60)
+            || self.days > 3650
+        {
+            return Err(invalid("请检查状态、同步间隔和历史天数"));
+        }
+        Ok(())
+    }
 }
 #[derive(Deserialize)]
 struct Update {
@@ -70,12 +93,7 @@ struct Update {
 pub async fn configure(host: &HostClient, payload: &[u8]) -> Result<Value, PluginFault> {
     let Update { settings, version } =
         serde_json::from_slice(payload).map_err(|_| invalid("配置格式错误"))?;
-    if !matches!(settings.status.as_str(), "" | "enabled" | "disabled")
-        || !matches!(settings.interval, 0 | 1 | 5 | 10 | 15 | 30 | 60)
-        || settings.days > 3650
-    {
-        return Err(invalid("请检查状态、同步间隔和历史天数"));
-    }
+    settings.validate()?;
     let version = save(host, "settings", json!(settings), version).await?;
     Ok(json!({"version":version}))
 }

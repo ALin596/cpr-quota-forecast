@@ -6,9 +6,13 @@ const props = defineProps<{ defaults: Templates }>()
 const templates = defineModel<Templates>({ required: true })
 const event = defineModel<EventType>('event', { required: true })
 const current = computed(() => templates.value[event.value])
-const variables = ['accountName', 'accountPlan', 'accountGroups', 'status', 'previousStatus', 'reason',
-  'suggestion', 'accountList', 'changedCount', 'availableCount', 'totalCount', 'estimatedCount',
-  'availableUsd', 'weeklyUsd', 'snapshotTime', 'time', 'event']
+const variables = computed(() => [
+  ...(event.value.startsWith('quota')
+    ? ['rule', 'hours', 'thresholdUsd', 'alertUsd', 'targetTime']
+    : ['accountName', 'accountPlan', 'accountGroups', 'previousStatus', 'suggestion', 'accountList', 'changedCount']),
+  'status', 'reason', 'availableCount', 'totalCount', 'estimatedCount', 'availableUsd', 'weeklyUsd',
+  'snapshotTime', 'time', 'event',
+])
 const field = ref<'title' | 'content'>('content')
 const title = ref<HTMLInputElement>()
 const body = ref<HTMLTextAreaElement>()
@@ -57,6 +61,8 @@ async function showPreview() {
         <option value="abnormal">账号异常</option>
         <option value="recovery">账号恢复</option>
         <option value="batch">多账号变化</option>
+        <option value="quotaLow">额度不足</option>
+        <option value="quotaRecovery">额度恢复</option>
       </select>
     </div>
     <label>标题<input ref="title" v-model="current.title" type="text" @focus="field = 'title'" /></label>

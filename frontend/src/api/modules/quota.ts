@@ -1,5 +1,5 @@
 import { request } from '../request'
-import type { Account } from '../../forecast'
+import type { Account, Prediction } from '../../forecast'
 
 export interface Settings {
   groups: string[]
@@ -26,9 +26,15 @@ interface SnapshotResponse {
   progress: [number, number] | null
   error: string | null
   warning: string | null
+  alertError: string | null
 }
 
 export type Action = 'snapshot' | 'sync' | 'rebuild' | 'afterRefresh'
+
+/** @param now 页面快照毫秒时间 @param settings 临时预览条件 @returns 已发布快照对应的预测，跨轮返回 null */
+export function loadForecast(now: number, settings: Settings) {
+  return request<Prediction | null>('api/forecast', { now, settings })
+}
 
 /**
  * @param action 读取快照、手动同步、全量重建或上游查询后补读

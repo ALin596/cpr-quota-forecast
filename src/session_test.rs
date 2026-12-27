@@ -77,7 +77,8 @@ async fn start() -> (
         let session = PluginSession::accept(r, w, SessionConfig::default())
             .await
             .unwrap();
-        session.run(plugin(json!({})).unwrap()).await.unwrap();
+        let app = plugin(session.handshake().configuration.clone()).unwrap();
+        session.run(app).await.unwrap();
     });
     let manifest = Manifest::from_author_slice(MANIFEST).unwrap();
     let handshake = Handshake {
@@ -87,7 +88,15 @@ async fn start() -> (
         instance_id: "test".into(),
         generation: 1,
         incarnation: "local".into(),
-        configuration: json!({}),
+        configuration: json!({
+            "monitor": { "webhook":true, "alerts": {
+                "current":{"enabled":true,"threshold":2},
+                "future":{"enabled":true,"threshold":3},
+                "hours":6,"recovery":true
+            }},
+            "webhook":json!({"url":"https://example.invalid/notify","method":"POST",
+                "query":{},"headers":{},"format":"text","body":"{{event}} {{hours}} {{alertUsd}}"}).to_string()
+        }),
         contributes: manifest.contributes,
     };
     write_frame(&mut host, &Frame::control(Message::Hello { handshake }))
@@ -112,9 +121,15 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
     let mut body_sent = false;
     let mut details = 0;
     let mut published = Value::Null;
-    for (id, path, body) in [
+    let mut pushes = Vec::new();
+    for (id, path, mut body) in [
         (1, "maintenance", json!({})),
         (3, "api/snapshot", json!({})),
+        (
+            4,
+            "api/forecast",
+            json!({"settings":host::Settings::default()}),
+        ),
         (5, "maintenance", json!({})),
         (
             7,
@@ -132,7 +147,15 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
         (25, "maintenance", json!({})),
         (27, "api/snapshot", json!({})),
         (29, "api/sync", json!({})),
+        (
+            31,
+            "api/forecast",
+            json!({"settings":host::Settings::default(),"now":0}),
+        ),
     ] {
+        if id == 4 {
+            body["now"] = published["now"].clone();
+        }
         if id == 25 {
             // 升级前的快照有历史满额，但账号目录尚未区分启用开关和凭据状态
             saved.get_mut("snapshot").unwrap()["value"]["format"] = json!(5);
@@ -147,9 +170,11 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
         } else {
             Stage::Management
         };
+        // 宿主调用使用奇数帧号，测试步骤编号可以连续
+        let call_id = id * 2 + 1;
         let context = CallContext {
             request: None,
-            call_id: id,
+            call_id,
             instance_id: "test".into(),
             generation: 1,
             incarnation: "local".into(),
@@ -171,7 +196,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
             &mut host,
             &Frame {
                 message: Message::Call {
-                    id,
+                    id: call_id,
                     method: if path == "maintenance" {
                         "plugin.reconcile"
                     } else {
@@ -268,6 +293,21 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                         })
                     }
                 }
+                Message::Callback { id, method, .. } if method == "host.http.do_stream" => {
+                    pushes.push(String::from_utf8(frame.payload).unwrap());
+                    Frame::control(Message::Result {
+                        id,
+                        result: json!({
+                            "status":204,"http_version":"HTTP/1.1","headers":[],"stream":"push","trailers":[]
+                        }),
+                    })
+                }
+                Message::Callback { id, method, .. } if method == "host.http.stream_close" => {
+                    Frame::control(Message::Result {
+                        id,
+                        result: json!({}),
+                    })
+                }
                 Message::Callback { id, method, .. } if method == "host.log" => {
                     Frame::control(Message::Result {
                         id,
@@ -331,6 +371,13 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                             assert_eq!(published["accounts"][1]["short"]["remainingUsd"], 0.0);
                             assert!(published["accounts"][1]["short"]["capacityUsd"].is_null());
                         }
+                        4 => {
+                            assert_eq!(data["current"], 1.25);
+                            assert_eq!(data["exhausted"], 1);
+                            assert!(data["demand"].is_null());
+                            assert_eq!(pushes, ["quotaLow 0 $1.25"]);
+                        }
+                        31 => assert!(data.is_null()),
                         7 => {
                             assert_eq!(data["version"], 1);
                             assert_eq!(saved["settings"]["value"]["days"], 14);
@@ -377,5 +424,8 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
             write_frame(&mut host, &reply).await.unwrap();
         }
     }
+    // 修改默认分组后没有匹配账号，旧余额不触发恢复；页面预览也不能产生推送
+    assert_eq!(pushes, ["quotaLow 0 $1.25"]);
+    assert!(saved["quota-alerts"]["value"]["current"]["amount"].is_null());
     task.abort();
 }

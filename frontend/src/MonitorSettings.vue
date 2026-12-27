@@ -1,14 +1,23 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { loadMonitor, loadReport, saveMonitor, testChannel, type Channel, type Edit, type EventType,
   type MonitorConfig, type Report, type WebhookDraft } from './api/modules/monitor'
 import { stamp } from './format'
 import MultiSelect from './MultiSelect.vue'
 import TemplateEditor from './TemplateEditor.vue'
 import WebhookEditor from './WebhookEditor.vue'
+import QuotaAlerts from './QuotaAlerts.vue'
+import type { Settings } from './api/modules/quota'
 
 type Option = { id: string; name: string }
-defineProps<{ page: string; accounts: Option[]; groups: Option[]; plans: Option[] }>()
+const props = defineProps<{
+  page: string
+  accounts: Option[]
+  groups: Option[]
+  plans: Option[]
+  defaults: Settings
+  snapshotTime: number
+}>()
 const events = {
   account_banned: '上游停用或封禁', credentials: '凭据过期或失效', account_unverified: '需要身份验证',
   disabled: '管理员停用', quota_exhausted: '额度耗尽', quota_paused: '额度暂停',
@@ -18,6 +27,7 @@ const channels = { serverChan: 'Server 酱 Max', webhook: '自定义 Webhook' }
 const config = ref<MonitorConfig>()
 const settings = computed(() => config.value?.settings)
 const report = ref<Report>()
+const delivery = computed(() => props.page === '额度预警' ? report.value?.alerts : report.value)
 let reportRevision = 0
 const reportError = ref('')
 const busy = ref('')
@@ -102,7 +112,7 @@ async function submit(channel?: Channel) {
     reportRevision++
     report.value = undefined
     reportError.value = ''
-    success.value = '已保存监控与推送配置'
+    success.value = '已保存监控、推送与预警配置'
     await load(revision)
     await refreshReport()
   } catch (e) {
@@ -113,7 +123,9 @@ async function submit(channel?: Channel) {
   }
 }
 
-// 只在监控或推送分栏打开时轮询摘要，离开参数配置即释放定时器
+// 手动同步完成后立即读取新判断，避免旧余额在预警页停留到下次轮询
+watch(() => props.snapshotTime, () => void refreshReport())
+// 只在监控、预警或推送分栏打开时轮询摘要，离开参数配置即释放定时器
 onMounted(() => {
   void load()
   void refreshReport()
@@ -151,6 +163,7 @@ onUnmounted(() => window.clearInterval(timer))
         </div>
       </section>
     </template>
+    <QuotaAlerts v-else-if="page === '额度预警'" v-model="settings.alerts" :defaults="defaults" :report="report?.alerts" />
     <template v-else>
       <section class="panel editor">
         <div class="heading">
@@ -181,17 +194,22 @@ onUnmounted(() => window.clearInterval(timer))
     </template>
     <section class="panel">
       <div class="heading">
-        <h2>监控与推送</h2>
-        <button class="primary" @click="submit()">保存监控与推送配置</button>
+        <h2>{{ page === '额度预警' ? '预警推送' : '监控与推送' }}</h2>
+        <button class="primary" @click="submit()">保存监控、推送与预警</button>
       </div>
-      <div v-if="report?.checked" class="filters">
+      <div v-if="page === '额度预警'" class="filters">
+        <span v-if="settings.serverChan">Server 酱 Max</span>
+        <span v-if="settings.webhook">自定义 Webhook</span>
+        <span v-if="!settings.serverChan && !settings.webhook">请在消息推送中启用渠道</span>
+      </div>
+      <div v-else-if="report?.checked" class="filters">
         <span>最近检查 {{ stamp(report.checked) }}</span><span>可用 {{ report.available }} / {{ report.total }}</span>
         <span>异常或受限 {{ report.errors }}</span><span>已停用 {{ report.disabled }}</span>
       </div>
       <small v-else>暂无检查记录</small>
       <div v-if="reportError || report?.failure" class="risk">{{ reportError || report?.failure }}</div>
-      <div v-if="report?.sending" class="risk">最近一轮推送结果待确认</div>
-      <div v-for="(item, i) in report?.results" :key="i" class="foot" :class="{ risk: !item.success }">
+      <div v-if="delivery?.sending" class="risk">最近一轮推送结果待确认</div>
+      <div v-for="(item, i) in delivery?.results" :key="i" class="foot" :class="{ risk: !item.success }">
         {{ stamp(item.time) }} · {{ channels[item.channel] }} · {{ item.message }}
       </div>
     </section>

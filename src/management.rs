@@ -29,6 +29,7 @@ pub fn registration() -> ManagementRegistration {
             "api/monitor/test",
             "api/monitor/preview",
             "api/snapshot",
+            "api/forecast",
             "api/settings",
             "api/sync",
             "api/rebuild",
@@ -68,10 +69,30 @@ async fn route(
     let host = call.host;
     let path = call.request.path.as_str();
     match path {
+        "api/forecast" => {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Query {
+                now: i64,
+                settings: host::Settings,
+            }
+            let input: Query = serde_json::from_slice(&call.payload)
+                .map_err(|_| host::invalid("预测参数格式错误"))?;
+            input.settings.validate()?;
+            let result = forecast.predict(&input.settings)?;
+            // 页面目录与走势需来自同一轮，跨轮时要求页面读取最新快照
+            Ok(if result.now == input.now {
+                json!(result)
+            } else {
+                Value::Null
+            })
+        }
         "api/monitor/accounts" => Ok(json!(host::accounts(&host).await?)),
         "api/monitor/status" => {
             let config = crate::settings::Config::read(configuration)?;
-            crate::monitor::report(&host, &config.settings).await
+            let mut report = crate::monitor::report(&host, &config.settings).await?;
+            report["alerts"] = crate::alerts::report(&host, &config.settings.alerts).await?;
+            Ok(report)
         }
         "api/monitor/preview" => {
             let input: Value = serde_json::from_slice(&call.payload)
@@ -104,8 +125,9 @@ async fn route(
                     _ if input["afterRefresh"] == true => Mode::AfterRefresh,
                     _ => Mode::Manual,
                 };
+                let config = crate::settings::Config::read(configuration)?;
                 forecast
-                    .update(&host, mode, &tokio::sync::OnceCell::new())
+                    .update(&host, mode, &tokio::sync::OnceCell::new(), &config)
                     .await?;
             }
             let mut data = forecast.view(since);

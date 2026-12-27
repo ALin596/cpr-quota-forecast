@@ -41,6 +41,7 @@ struct Published {
     snapshot: Snapshot,
     error: Option<String>,
     warning: Option<String>,
+    alert_error: Option<String>,
     last_run: i64,
     restored: bool,
     progress: Option<(usize, usize)>,
@@ -61,7 +62,8 @@ impl Forecast {
             "running": running,
             "progress": current.progress,
             "error": current.error,
-            "warning": current.warning
+            "warning": current.warning,
+            "alertError": current.alert_error
         });
         if since != current.snapshot.view["now"].as_i64() {
             response["snapshot"] = current.snapshot.view.clone();
@@ -73,11 +75,23 @@ impl Forecast {
         crate::forecast::summarize(&self.published.read().unwrap().snapshot.view, usable, now)
     }
 
+    pub fn predict(
+        &self,
+        settings: &host::Settings,
+    ) -> Result<crate::forecast::Prediction, PluginFault> {
+        let state = self.published.read().unwrap();
+        if state.snapshot.view.is_null() {
+            return Err(host::invalid("暂无完整快照，请同步数据"));
+        }
+        crate::forecast::calculate(&state.snapshot.view, settings)
+    }
+
     pub async fn update(
         &self,
         host: &HostClient,
         mode: Mode,
         directory: &tokio::sync::OnceCell<Vec<host::Account>>,
+        config: &crate::settings::Config,
     ) -> Result<(), PluginFault> {
         // 只在调度到期时占用同步锁，避免空闲维护检查拦截手动同步。
         let mut restore_only = false;
@@ -112,6 +126,11 @@ impl Forecast {
             let mut state = self.published.write().unwrap();
             state.error = Some(error.message.clone());
             state.progress = None;
+        } else if !restore_only {
+            // 手动和后台同步共用这把锁，只有真正发布新数据才触发判断，恢复旧快照时跳过
+            if let Err(error) = crate::alerts::check(host, config, self).await {
+                self.published.write().unwrap().alert_error = Some(error.message);
+            }
         }
         result
     }
@@ -210,6 +229,7 @@ impl Forecast {
         *self.published.write().unwrap() = Published {
             snapshot,
             error: None,
+            alert_error: None,
             warning,
             last_run: now,
             restored: true,

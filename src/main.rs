@@ -1,4 +1,5 @@
 //! 维护任务与管理页面共享同一实例的预测快照
+mod alerts;
 mod forecast;
 mod history;
 mod host;
@@ -53,10 +54,10 @@ fn plugin(
             async move {
                 // 同一轮复用账号目录。用量或额度扫描失败时仍检查最新账号状态
                 let directory = tokio::sync::OnceCell::new();
-                let sync = worker
-                    .update(&call.host, snapshot::Mode::Scheduled, &directory)
-                    .await;
                 let config = settings::Config::read(&config)?;
+                let sync = worker
+                    .update(&call.host, snapshot::Mode::Scheduled, &directory, &config)
+                    .await;
                 monitor::check(&call.host, &config, &worker, &directory).await?;
                 sync?;
                 Ok(TypedReply::new(Empty {}))

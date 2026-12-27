@@ -108,7 +108,7 @@ impl Status {
 }
 
 impl Scope {
-    fn includes(&self, a: &Account) -> bool {
+    pub fn includes(&self, a: &Account) -> bool {
         (self.ids.is_empty() || self.ids.contains(&a.id))
             && (self.plans.is_empty()
                 || self
