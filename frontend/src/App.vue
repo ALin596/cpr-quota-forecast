@@ -21,11 +21,15 @@ import {
 } from './api/modules/quota'
 import Trend from './Trend.vue'
 import MultiSelect from './MultiSelect.vue'
+import MonitorSettings from './MonitorSettings.vue'
+import { loadDirectory } from './api/modules/monitor'
 
 const snapshot = shallowRef<Snapshot>()
 const accounts = computed(() => snapshot.value?.accounts ?? [])
 const now = computed(() => snapshot.value?.now ?? 0)
 const tabs = ['预测概览', '参数配置'] as const
+const sections = ['基础配置', '账号监控', '消息推送'] as const
+const section = ref<(typeof sections)[number]>('基础配置')
 const tab = ref<(typeof tabs)[number]>('预测概览')
 const settings = ref<Settings>({
   groups: [],
@@ -53,9 +57,27 @@ const confirmation = ref<Account[]>([])
 let timer: number
 let lastCheck = Date.now()
 let disposed = false
+const monitoring = computed(() => tab.value === '参数配置' && section.value !== '基础配置')
+const directory = shallowRef<Awaited<ReturnType<typeof loadDirectory>>>()
+const directoryError = ref('')
+// 监控范围按当前目录选取，离开配置页后丢弃迟到的响应，避免覆盖预测快照的筛选项
+watch(monitoring, async (active, _, onCleanup) => {
+  directory.value = undefined
+  directoryError.value = ''
+  if (!active) return
+  let stale = false
+  onCleanup(() => { stale = true })
+  try {
+    const items = await loadDirectory()
+    if (!stale) directory.value = items
+  } catch (e) {
+    if (!stale) directoryError.value = '读取监控目录失败 · ' + String(e)
+  }
+})
+const choices = computed(() => directory.value ?? accounts.value)
 const groupOptions = computed(() => {
   const options = new Map<string, { id: string; name: string; count: number }>()
-  for (const a of accounts.value) {
+  for (const a of choices.value) {
     for (const group of a.groups.length ? a.groups : [{ id: '', name: '未分组' }]) {
       const item = options.get(group.id) ?? { ...group, count: 0 }
       item.count++
@@ -65,7 +87,7 @@ const groupOptions = computed(() => {
   return Array.from(options.values(), (g) => ({ id: g.id, name: g.name + ' · ' + g.count }))
 })
 const plans = computed(() =>
-  Array.from(new Set(accounts.value.map((a) => a.planType || '未知')), (id) => ({ id, name: id })),
+  Array.from(new Set(choices.value.map((a) => a.planType || '未知')), (id) => ({ id, name: id })),
 )
 const models = computed(() =>
   Array.from(new Set(accounts.value.flatMap((a) => a.hours.map((h) => h[1])))).sort(),
@@ -262,7 +284,12 @@ onUnmounted(() => {
     <div v-if="report" class="notice" role="status">
       {{ report }}<button @click="report = ''">关闭</button>
     </div>
-    <section class="panel scope">
+    <nav v-if="tab === '参数配置'" aria-label="配置分类">
+      <button v-for="item in sections" :key="item" :aria-pressed="item === section" @click="section = item">
+        {{ item }}
+      </button>
+    </nav>
+    <section v-if="tab === '预测概览' || section === '基础配置'" class="panel scope">
       <div class="heading">
         <h2>
           {{ tab === '参数配置' ? '默认统计范围' : '额度范围' }}
@@ -302,7 +329,15 @@ onUnmounted(() => {
       </div>
       <small v-if="settings.status !== 'enabled'">停用账号按重新启用后的容量模拟</small>
     </section>
-    <template v-if="tab === '参数配置'">
+    <div v-if="directoryError" class="notice warn" role="alert">{{ directoryError }}</div>
+    <MonitorSettings
+      v-if="monitoring"
+      :page="section"
+      :accounts="choices"
+      :plans="plans"
+      :groups="groupOptions"
+    />
+    <template v-else-if="tab === '参数配置'">
       <section class="panel">
         <div class="heading"><h2>数据同步</h2></div>
         <div class="filters">

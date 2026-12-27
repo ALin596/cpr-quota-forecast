@@ -77,7 +77,7 @@ async fn start() -> (
         let session = PluginSession::accept(r, w, SessionConfig::default())
             .await
             .unwrap();
-        session.run(plugin().unwrap()).await.unwrap();
+        session.run(plugin(json!({})).unwrap()).await.unwrap();
     });
     let manifest = Manifest::from_author_slice(MANIFEST).unwrap();
     let handshake = Handshake {

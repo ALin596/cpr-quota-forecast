@@ -3,7 +3,7 @@ use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
         host::{StateGetResult, StatePutResult},
-        middleware::http::Version,
+        middleware::{MiddlewareHeader, http::Version},
     },
     client::{HostClient, HttpBody, HttpFrame, HttpRequest},
 };
@@ -81,24 +81,37 @@ pub async fn configure(host: &HostClient, payload: &[u8]) -> Result<Value, Plugi
 }
 
 #[derive(Deserialize, Serialize)]
-struct Group {
-    id: String,
-    name: String,
+pub struct Group {
+    pub id: String,
+    pub name: String,
 }
 #[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Account {
     pub id: String,
-    name: Option<String>,
+    pub name: Option<String>,
     #[serde(skip_serializing)]
     email: Option<String>,
     #[serde(skip_serializing)]
     account_id: Option<String>,
-    enabled: bool,
-    status: String,
+    pub enabled: bool,
+    pub status: String,
+    #[serde(skip_serializing)]
+    pub error_reason: Option<String>,
+    #[serde(skip_serializing)]
+    pub quota: Option<Restrictions>,
     pub plan_type: Option<String>,
-    groups: Vec<Group>,
+    pub groups: Vec<Group>,
 }
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Restrictions {
+    pub rate_limit_reason: Option<String>,
+    pub rate_limited_until: Option<String>,
+    pub model_rate_limits: Vec<Value>,
+    pub paused_windows: Vec<String>,
+}
+
 impl Account {
     // 与宿主账号列表共用显示顺序，筛选和表格只接收最终选中的名称。
     fn resolve_name(&mut self) {
@@ -121,40 +134,76 @@ struct Page {
     items: Vec<Account>,
 }
 #[derive(Deserialize)]
-struct Response {
+struct Response<T> {
     code: u16,
-    data: Page,
+    data: T,
 }
 
-// 只向页面投影筛选所需字段，管理接口内的备注和连接信息不进入缓存。
+// 账号目录和实例配置统一通过宿主内部管理路由，错误时只返回安全提示
+pub async fn admin<T: serde::de::DeserializeOwned>(
+    host: &HostClient,
+    uri: String,
+    payload: Option<Value>,
+) -> Result<T, PluginFault> {
+    let (method, headers, body) = match payload {
+        Some(value) => (
+            "POST",
+            vec![MiddlewareHeader {
+                name: "content-type".into(),
+                value: b"application/json".to_vec(),
+            }],
+            HttpBody::from_bytes(value.to_string().into_bytes()),
+        ),
+        None => ("GET", vec![], HttpBody::empty()),
+    };
+    let mut response = host
+        .dispatch_http(HttpRequest {
+            settings: Value::Null,
+            method: method.into(),
+            uri,
+            version: Version::Http11,
+            headers,
+            body,
+            timeout_ms: Some(20000),
+        })
+        .await
+        .map_err(|_| invalid("宿主请求未完成，请刷新核对"))?;
+    let mut bytes = Vec::new();
+    while let Some(frame) = response.body.read().await? {
+        if let HttpFrame::Data(chunk) = frame {
+            bytes.extend_from_slice(&chunk);
+        }
+    }
+    if response.status == 409 {
+        return Err(invalid("实例配置已变更，请刷新后再保存"));
+    }
+    if response.status != 200 {
+        return Err(invalid(&format!(
+            "宿主请求失败（HTTP {}）",
+            response.status
+        )));
+    }
+    let result: Response<T> =
+        serde_json::from_slice(&bytes).map_err(|_| invalid("宿主响应格式异常"))?;
+    if result.code != 200 {
+        return Err(invalid("宿主操作失败"));
+    }
+    Ok(result.data)
+}
+
+// 只向页面投影筛选所需字段，管理接口内的备注和连接信息不进入缓存
 pub async fn accounts(host: &HostClient) -> Result<Vec<Account>, PluginFault> {
     let mut accounts = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for page in 1.. {
-        let mut response = host
-            .dispatch_http(HttpRequest {
-                settings: Value::Null,
-                method: "GET".into(),
-                uri: format!("/api/admin/accounts?provider=openai&page={page}&pageSize=100"),
-                version: Version::Http11,
-                headers: vec![],
-                body: HttpBody::empty(),
-                timeout_ms: Some(20000),
-            })
-            .await?;
-        let mut bytes = Vec::new();
-        while let Some(frame) = response.body.read().await? {
-            if let HttpFrame::Data(chunk) = frame {
-                bytes.extend_from_slice(&chunk);
-            }
-        }
-        let result: Response =
-            serde_json::from_slice(&bytes).map_err(|_| invalid("宿主账号列表或分组格式异常"))?;
-        if response.status != 200 || result.code != 200 {
-            return Err(invalid("读取宿主账号列表失败"));
-        }
-        let done = result.data.items.len() < 100;
-        for mut item in result.data.items {
+        let result: Page = admin(
+            host,
+            format!("/api/admin/accounts?provider=openai&page={page}&pageSize=100"),
+            None,
+        )
+        .await?;
+        let done = result.items.len() < 100;
+        for mut item in result.items {
             if seen.insert(item.id.clone()) {
                 item.resolve_name();
                 accounts.push(item);

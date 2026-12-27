@@ -46,7 +46,7 @@ struct Published {
     progress: Option<(usize, usize)>,
 }
 
-fn now_ms() -> i64 {
+pub fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .unwrap()
@@ -69,7 +69,16 @@ impl Forecast {
         response
     }
 
-    pub async fn update(&self, host: &HostClient, mode: Mode) -> Result<(), PluginFault> {
+    pub fn balance(&self, usable: &[&host::Account], now: i64) -> crate::forecast::Balance {
+        crate::forecast::summarize(&self.published.read().unwrap().snapshot.view, usable, now)
+    }
+
+    pub async fn update(
+        &self,
+        host: &HostClient,
+        mode: Mode,
+        directory: &tokio::sync::OnceCell<Vec<host::Account>>,
+    ) -> Result<(), PluginFault> {
         // 只在调度到期时占用同步锁，避免空闲维护检查拦截手动同步。
         let mut restore_only = false;
         if mode == Mode::Scheduled {
@@ -91,7 +100,13 @@ impl Forecast {
         };
         self.published.write().unwrap().progress = None;
         let result = self
-            .run(host, &mut cache, mode == Mode::Rebuild, restore_only)
+            .run(
+                host,
+                &mut cache,
+                mode == Mode::Rebuild,
+                restore_only,
+                directory,
+            )
             .await;
         if let Err(error) = &result {
             let mut state = self.published.write().unwrap();
@@ -107,6 +122,7 @@ impl Forecast {
         cache: &mut Cache,
         rebuild: bool,
         restore_only: bool,
+        directory: &tokio::sync::OnceCell<Vec<host::Account>>,
     ) -> Result<(), PluginFault> {
         let started = Instant::now();
         let (head, version) = host::read(host, "snapshot").await?;
@@ -128,7 +144,7 @@ impl Forecast {
         if restore_only {
             return Ok(());
         }
-        let accounts = host::accounts(host).await?;
+        let accounts = directory.get_or_try_init(|| host::accounts(host)).await?;
         // 先收齐宿主已有的额度读数，再确定费用扫描截止时间。全量扫描期间新到的读数留给下一轮。
         let mut observations = Vec::with_capacity(accounts.len());
         for batch in accounts.chunks(4) {

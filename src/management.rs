@@ -22,6 +22,12 @@ const JSON: &str = "application/json";
 pub fn registration() -> ManagementRegistration {
     ManagementRegistration {
         routes: [
+            "api/monitor",
+            "api/monitor/accounts",
+            "api/monitor/status",
+            "api/monitor/save",
+            "api/monitor/test",
+            "api/monitor/preview",
             "api/snapshot",
             "api/settings",
             "api/sync",
@@ -56,11 +62,31 @@ pub fn registration() -> ManagementRegistration {
 
 async fn route(
     forecast: &Forecast,
+    configuration: &Value,
     call: TypedCall<ManagementRequest>,
 ) -> Result<Value, PluginFault> {
     let host = call.host;
     let path = call.request.path.as_str();
     match path {
+        "api/monitor/accounts" => Ok(json!(host::accounts(&host).await?)),
+        "api/monitor/status" => {
+            let config = crate::settings::Config::read(configuration)?;
+            crate::monitor::report(&host, &config.settings).await
+        }
+        "api/monitor/preview" => {
+            let input: Value = serde_json::from_slice(&call.payload)
+                .map_err(|_| host::invalid("预览请求格式错误"))?;
+            let templates: crate::notification::template::Templates =
+                serde_json::from_value(input["templates"].clone())
+                    .map_err(|_| host::invalid("请检查消息模板"))?;
+            let vars = templates.sample(input["event"].as_str().unwrap_or("abnormal"))?;
+            Ok(json!({"title":vars["title"],"content":vars["content"]}))
+        }
+        "api/monitor" | "api/monitor/save" | "api/monitor/test" => {
+            crate::settings::Config::read(configuration)?
+                .route(&host, &call.context.instance_id, path, &call.payload)
+                .await
+        }
         "api/settings" => host::configure(&host, &call.payload).await,
         "api/refresh" => {
             let query: QuotaFactsQuery =
@@ -78,7 +104,9 @@ async fn route(
                     _ if input["afterRefresh"] == true => Mode::AfterRefresh,
                     _ => Mode::Manual,
                 };
-                forecast.update(&host, mode).await?;
+                forecast
+                    .update(&host, mode, &tokio::sync::OnceCell::new())
+                    .await?;
             }
             let mut data = forecast.view(since);
             if since.is_none() {
@@ -94,9 +122,10 @@ async fn route(
 
 pub async fn handle(
     cache: Arc<Forecast>,
+    configuration: Arc<Value>,
     call: TypedCall<ManagementRequest>,
 ) -> Result<TypedReply<ManagementResponse>, PluginFault> {
-    let (status, value) = match route(&cache, call).await {
+    let (status, value) = match route(&cache, &configuration, call).await {
         Ok(data) => (200, data),
         Err(error) => (
             error.http_status.unwrap_or(400),
