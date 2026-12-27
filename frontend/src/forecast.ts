@@ -29,6 +29,7 @@ export interface Account {
   shortExpected?: boolean
   weekExpected?: boolean
   enabled: boolean
+  status: string
   observed: number | null
   short: WindowData | null
   week: WindowData | null
@@ -241,7 +242,8 @@ export function forecast(
   const { totals, missingHours, todayTokens } = aggregate(accounts, model, now, days)
   const predict = train(totals, now, days)
   for (const a of accounts) {
-    if (!selectedIds.has(a.id)) continue
+    // 凭据出错后仍可能保留有效期内的额度读数，历史用量只参与上面的需求统计
+    if (!selectedIds.has(a.id) || a.status === 'error') continue
     // 短窗刚重置时仍可统计周余额，只有约束完整的账号参与后续调度。
     const week = bucket(a.week, now, WEEK)
     if (week) weeks.push(week)

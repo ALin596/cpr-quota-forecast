@@ -28,7 +28,7 @@ pub struct Forecast {
 }
 
 // 快照索引只在全部分片写入后切换，页面和下轮校准基准始终属于同一轮
-const SNAPSHOT_FORMAT: u64 = 5;
+const SNAPSHOT_FORMAT: u64 = 6;
 
 #[derive(Default, Serialize, Deserialize)]
 struct Snapshot {
@@ -112,11 +112,14 @@ impl Forecast {
         let (head, version) = host::read(host, "snapshot").await?;
         let cold = !self.published.read().unwrap().restored;
         if cold {
-            // 旧快照没有独立的容量基准，第一次同步从宿主留存的观测重新计算
-            let restored = if head["format"] == SNAPSHOT_FORMAT {
-                restore(host, &head).await?
-            } else {
-                Snapshot::default()
+            let restored = match head["format"].as_u64() {
+                Some(SNAPSHOT_FORMAT) => restore(host, &head).await?,
+                // 第 5 版快照缺少账号状态，只继承满额基准，等待同步后再展示供给
+                Some(5) => Snapshot {
+                    memory: restore(host, &head).await?.memory,
+                    view: Value::Null,
+                },
+                _ => Snapshot::default(),
             };
             let mut state = self.published.write().unwrap();
             state.snapshot = restored;

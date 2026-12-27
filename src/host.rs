@@ -1,4 +1,4 @@
-//! 通过宿主服务读取账号目录并保存插件配置和额度快照。
+//! 通过宿主服务读取账号目录并保存插件配置和额度快照
 use gateway_plugin_sdk::{
     ErrorCode, PluginFault,
     call::{
@@ -95,6 +95,7 @@ pub struct Account {
     #[serde(skip_serializing)]
     account_id: Option<String>,
     enabled: bool,
+    status: String,
     pub plan_type: Option<String>,
     groups: Vec<Group>,
 }
@@ -185,7 +186,7 @@ fn account_label_uses_first_nonblank_identity() {
         (None, None, None, "local"),
     ] {
         let mut account: Account = serde_json::from_value(json!({
-            "id":"local","name":name,"email":email,"accountId":upstream,"enabled":true,"groups":[]
+            "id":"local","name":name,"email":email,"accountId":upstream,"enabled":true,"status":"normal","groups":[]
         }))
         .unwrap();
         account.resolve_name();

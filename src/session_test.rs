@@ -1,4 +1,4 @@
-//! 用 SDK 帧模拟管理端，确保同步、分页、额度差分和页面字段使用一致的账号标识。
+//! 用 SDK 帧模拟管理端，确保同步、分页、额度差分和页面字段使用一致的账号标识
 use super::*;
 use gateway_plugin_sdk::{
     CallContext, Frame, Handshake, Message, PROTOCOL_VERSION, ResolvedCallBudgets, Stage,
@@ -129,9 +129,16 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
         (19, "api/sync", json!({})),
         (21, "maintenance", json!({})),
         (23, "api/snapshot", json!({})),
+        (25, "maintenance", json!({})),
+        (27, "api/snapshot", json!({})),
+        (29, "api/sync", json!({})),
     ] {
+        if id == 25 {
+            // 升级前的快照有历史满额，但账号目录尚未区分启用开关和凭据状态
+            saved.get_mut("snapshot").unwrap()["value"]["format"] = json!(5);
+        }
         // 手动模式下重启仅恢复已持久化的版本，不扫描用量。
-        if matches!(id, 15 | 21) {
+        if matches!(id, 15 | 21 | 25) {
             task.abort();
             (host, task, budgets) = start().await;
         }
@@ -216,10 +223,11 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                             } else {
                                 "账号"
                             };
+                            let status = if round == 3 { "error" } else { "normal" };
                             serde_json::to_vec(&json!({
                                 "code": 200, "data": {"items": [
-                                    {"id":"a","name":name,"planType":"plus","enabled":true,"groups":[]},
-                                    {"id":"empty","enabled":true,"groups":[]}
+                                    {"id":"a","name":name,"planType":"plus","enabled":true,"status":status,"groups":[]},
+                                    {"id":"empty","enabled":true,"status":"quota_exhausted","groups":[]}
                                 ]}
                             }))
                             .unwrap()
@@ -295,7 +303,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                             round,
                             match id {
                                 15 => 3,
-                                21 => 4,
+                                21 | 25 => 4,
                                 _ => 1,
                             }
                         );
@@ -333,6 +341,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                         }
                         13 => {
                             assert_eq!(round, 3);
+                            assert_eq!(data["snapshot"]["accounts"][0]["status"], "error");
                             assert_eq!(
                                 data["snapshot"]["accounts"][0]["short"]["remainingUsd"],
                                 1.25
@@ -342,6 +351,7 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                         }
                         19 => {
                             assert!(data["warning"].is_string());
+                            assert_eq!(data["snapshot"]["accounts"][0]["status"], "normal");
                             assert_eq!(
                                 data["snapshot"]["accounts"][0]["short"]["remainingUsd"],
                                 1.2125
@@ -351,6 +361,12 @@ async fn maintenance_publishes_complete_snapshots_without_upstream_refresh() {
                         17 | 23 => {
                             assert_eq!(data["snapshot"], published);
                             assert_eq!(data["settings"]["interval"], 0);
+                        }
+                        27 => assert!(data["snapshot"].is_null()),
+                        29 => {
+                            let row = &data["snapshot"]["accounts"][0];
+                            assert_eq!(row["status"], "normal");
+                            assert_eq!(row["short"]["remainingUsd"], 1.25);
                         }
                         _ => unreachable!(),
                     }

@@ -17,6 +17,7 @@ function account(short: number, week: number, load: number): Account {
     name: '账号',
     groups: [],
     enabled: true,
+    status: 'normal',
     planType: 'plus',
     observed: now,
     short: window(short, 5),
@@ -71,6 +72,29 @@ test('筛选仅改变供给，全账号含停用账号的历史决定需求', ()
     assert.equal(result.demand, 840)
     assert.equal(result.count, ids.length)
   }
+})
+
+test('凭据错误时保留历史需求，凭据恢复后重新计入供给', () => {
+  const a = account(10, 141.27, 2)
+  const ids = new Set([a.id])
+  a.status = 'error'
+  a.short!.reset = now
+  const expired = forecast([a], ids, now, 28, '')
+  assert.equal(expired.weekly, 0)
+  assert.equal(expired.weeklyCapacity, 0)
+  assert.equal(expired.weekCount, 0)
+  assert.equal(expired.demand, 336)
+
+  a.short!.reset = now + HOUR
+  const fresh = forecast([a], ids, now, 28, '')
+  assert.equal(fresh.current, 0)
+  assert.equal(fresh.count, 0)
+  assert.equal(fresh.points.length, 0)
+
+  a.status = 'normal'
+  const restored = forecast([a], ids, now, 28, '')
+  assert.equal(restored.weekly, 141.27)
+  assert.equal(restored.current, 10)
 })
 
 test('单周账号按周独立重置，历史双窗账号缺窗时单列仍然可读', () => {

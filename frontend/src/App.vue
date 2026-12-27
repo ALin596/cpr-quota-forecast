@@ -451,27 +451,31 @@ onUnmounted(() => {
                   {{ a.name }}<small>{{ a.groups.map((g) => g.name).join('、') || '未分组' }}</small>
                 </td>
                 <td>
-                  {{ a.planType || '未知'
-                  }}<small :class="{ enabled: a.enabled }">{{ a.enabled ? '已启用' : '已停用' }}</small>
+                  {{ a.planType || '未知' }}
+                  <small v-if="a.status === 'error'" class="risk">凭据错误</small>
+                  <small v-else :class="{ enabled: a.enabled }">{{ a.enabled ? '已启用' : '已停用' }}</small>
                 </td>
-                <!-- 同一账号的两个窗口独立显示，过期或缺失的窗口仅影响对应列与合计资格。 -->
-                <td v-for="(w, index) in windows(a)" :key="'usd' + index">
-                  <b>{{ showWindow(a, index) }}</b>
-                  <small v-if="w?.source">
-                    {{ sourceLabels[w.source] }}<template v-if="w.source === 'blended'"> · 已采样 {{ w.sampledPercent.toFixed(1) }}%</template>
-                    <template v-if="w.lowSample"> · 样本偏少</template>
-                  </small>
-                  <small v-if="w?.usedUsd != null">本期已记 {{ money(w.usedUsd) }}</small>
-                  <small v-if="w?.cycleCost.missing">本期费用{{ coverageText(w.cycleCost) }}</small>
-                  <small v-if="w?.sampleCost.missing" class="risk">预测样本{{ coverageText(w.sampleCost) }}</small>
-                  <small v-if="w?.remainingUsd === 0 && w.capacityUsd === null && w.reset && w.reset > now">满额待估算</small>
-                </td>
-                <td v-for="(w, index) in windows(a)" :key="'reset' + index">
-                  <div v-if="remaining(w) !== null" class="bar">
-                    <progress :value="remaining(w) ?? 0" max="100" />{{ remaining(w)?.toFixed(1) }}%
-                  </div>
-                  <small>{{ stamp(w?.reset ?? null) }}</small>
-                </td>
+                <!-- 凭据错误时两个窗口都可能残留上次成功的读数，整行隐藏余额和重置进度 -->
+                <td v-if="a.status === 'error'" colspan="4">未计入当前可用和周剩余额度</td>
+                <template v-else>
+                  <td v-for="(w, index) in windows(a)" :key="'usd' + index">
+                    <b>{{ showWindow(a, index) }}</b>
+                    <small v-if="w?.source">
+                      {{ sourceLabels[w.source] }}<template v-if="w.source === 'blended'"> · 已采样 {{ w.sampledPercent.toFixed(1) }}%</template>
+                      <template v-if="w.lowSample"> · 样本偏少</template>
+                    </small>
+                    <small v-if="w?.usedUsd != null">本期已记 {{ money(w.usedUsd) }}</small>
+                    <small v-if="w?.cycleCost.missing">本期费用{{ coverageText(w.cycleCost) }}</small>
+                    <small v-if="w?.sampleCost.missing" class="risk">预测样本{{ coverageText(w.sampleCost) }}</small>
+                    <small v-if="w?.remainingUsd === 0 && w.capacityUsd === null && w.reset && w.reset > now">满额待估算</small>
+                  </td>
+                  <td v-for="(w, index) in windows(a)" :key="'reset' + index">
+                    <div v-if="remaining(w) !== null" class="bar">
+                      <progress :value="remaining(w) ?? 0" max="100" />{{ remaining(w)?.toFixed(1) }}%
+                    </div>
+                    <small>{{ stamp(w?.reset ?? null) }}</small>
+                  </td>
+                </template>
                 <td>{{ stamp(a.observed) }}</td>
                 <td><button :disabled="!!busy" @click="confirmation = [a]">查询上游</button></td>
               </tr>
