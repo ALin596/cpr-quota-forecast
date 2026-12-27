@@ -42,9 +42,19 @@ export interface MonitorSettings {
   alerts: AlertRules
   started: number
 }
+interface CompatibilityConfirmation {
+  hostFingerprint: string
+  instanceId: string
+  instanceRevision: number
+  artifactSha256: string
+}
 export interface MonitorConfig {
   settings: MonitorSettings
   revision: number
+  compatibility: {
+    compatibilityWarning: string
+    compatibilityConfirmation: CompatibilityConfirmation
+  } | null
   defaults: Templates
   hasKey: boolean
   hasWebhook: boolean
@@ -77,6 +87,7 @@ export interface Report {
 export interface Edit {
   settings: MonitorSettings
   revision: number
+  compatibilityConfirmation?: CompatibilityConfirmation
   sendKey?: string
   clearKey: boolean
   clearWebhook: boolean

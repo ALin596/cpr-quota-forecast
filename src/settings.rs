@@ -83,6 +83,7 @@ pub struct Config {
 struct Edit {
     settings: Settings,
     revision: u64,
+    compatibility_confirmation: Option<CompatibilityConfirmation>,
     send_key: Option<String>,
     webhook: Option<Webhook>,
     #[serde(default)]
@@ -103,6 +104,23 @@ struct Instance {
     revision: u64,
     runtime: Runtime,
     bindings: Value,
+    compatibility_warning: Option<String>,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompatibilityConfirmation {
+    host_fingerprint: String,
+    instance_id: String,
+    instance_revision: u64,
+    artifact_sha256: String,
+}
+
+#[derive(Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CompatibilityPlan {
+    compatibility_warning: String,
+    compatibility_confirmation: CompatibilityConfirmation,
 }
 
 #[derive(Deserialize)]
@@ -148,26 +166,41 @@ impl Config {
     ) -> Result<Value, PluginFault> {
         if path == "api/monitor" {
             let current = instance(host, id).await?;
+            // 只把本次启动的风险和确认信息交给页面，版本草稿中的配置不参与编辑
+            let plan = if current.compatibility_warning.is_some() {
+                let uri = format!(
+                    "/api/admin/plugins/instances/version-plan?id={id}&artifactSha256={}",
+                    current.artifact_sha256
+                );
+                let plan: CompatibilityPlan = admin(host, uri, None).await?;
+                if plan.compatibility_confirmation.instance_revision != current.revision {
+                    return Err(invalid("实例配置已变更，请刷新后再保存"));
+                }
+                Some(plan)
+            } else {
+                None
+            };
             return Ok(
                 json!({"settings":self.settings,"revision":current.revision,"defaults":Templates::default(),
+                "compatibility":plan,
                 "hasKey":self.secrets.send_key.is_some(),"hasWebhook":self.secrets.webhook.is_some()}),
             );
         }
-        let edit: Edit = serde_json::from_slice(payload)
+        let mut edit: Edit = serde_json::from_slice(payload)
             .map_err(|_| invalid("请检查监控配置及 Webhook 键值对格式"))?;
-        let mut settings = edit.settings;
+        let settings = &mut edit.settings;
         let mut secrets = json!({});
         if edit.clear_key {
             secrets["sendKey"] = Value::Null;
             self.secrets.send_key = None;
-        } else if let Some(key) = edit.send_key {
+        } else if let Some(key) = edit.send_key.take() {
             secrets["sendKey"] = json!(key);
             self.secrets.send_key = Some(key);
         }
         if edit.clear_webhook {
             secrets["webhook"] = Value::Null;
             self.secrets.webhook = None;
-        } else if let Some(webhook) = edit.webhook {
+        } else if let Some(webhook) = edit.webhook.take() {
             let encoded = json!(webhook).to_string();
             if encoded.len() > 8192 {
                 return Err(invalid("Webhook 配置超过宿主单项密钥上限 8192 字节"));
@@ -207,27 +240,64 @@ impl Config {
             self.settings.started
         };
         let current = instance(host, id).await?;
-        if current.revision != edit.revision {
-            return Err(invalid("实例配置已变更，请刷新后再保存"));
-        }
-        let change = json!({
-            "id": id,
-            "instance": {
-                "expectedRevision": edit.revision,
-                "name": current.name,
-                "artifactSha256": current.artifact_sha256,
-                "enabled": true,
-                "bindings": current.bindings,
-                "configuration": {"monitor": settings},
-                "secrets": secrets
-            }
-        });
         let _: Value = admin(
             host,
             "/api/admin/plugins/instances/update".into(),
-            Some(change),
+            Some(edit.instance_update(current, secrets)?),
         )
         .await?;
         Ok(json!({"saved":true}))
     }
+}
+
+impl Edit {
+    fn instance_update(self, current: Instance, secrets: Value) -> Result<Value, PluginFault> {
+        if current.revision != self.revision {
+            return Err(invalid("实例配置已变更，请刷新后再保存"));
+        }
+        let mut change = json!({
+            "id": current.id,
+            "instance": {
+                "expectedRevision": self.revision,
+                "name": current.name,
+                "artifactSha256": current.artifact_sha256,
+                "enabled": true,
+                "bindings": current.bindings,
+                "configuration": {"monitor": self.settings},
+                "secrets": secrets
+            }
+        });
+        // 宿主复核用户确认时的指纹、实例版本和制品，保存时重新生成会跳过变更检查
+        if let Some(confirmation) = self.compatibility_confirmation {
+            change["instance"]["compatibilityConfirmation"] = json!(confirmation);
+        }
+        Ok(change)
+    }
+}
+
+#[test]
+fn startup_confirmation_applies_only_to_the_edited_revision() {
+    let confirmation = json!({
+        "hostFingerprint":"host", "instanceId":"test", "instanceRevision":7, "artifactSha256":"package"
+    });
+    let current = |revision| {
+        serde_json::from_value(json!({
+            "id":"test", "name":"预测", "artifactSha256":"package", "enabled":true,
+            "revision":revision, "runtime":{"actualRevision":revision}, "bindings":[],
+            "compatibilityWarning":"版本不兼容"
+        }))
+        .unwrap()
+    };
+    let edit = || {
+        serde_json::from_value::<Edit>(json!({
+            "settings":{}, "revision":7, "compatibilityConfirmation":confirmation
+        }))
+        .unwrap()
+    };
+    let update = edit().instance_update(current(7), json!({})).unwrap();
+    let instance = &update["instance"];
+    assert_eq!(instance["compatibilityConfirmation"], confirmation);
+    assert_eq!(instance["expectedRevision"], 7);
+    assert!(Config::read(&instance["configuration"]).is_ok());
+    assert!(edit().instance_update(current(8), json!({})).is_err());
 }

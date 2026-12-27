@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
+import { computed, onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
 import { loadMonitor, loadReport, saveMonitor, testChannel, type Channel, type Edit, type EventType,
   type MonitorConfig, type Report, type WebhookDraft } from './api/modules/monitor'
 import { stamp } from './format'
@@ -31,6 +31,7 @@ const delivery = computed(() => props.page === '额度预警' ? report.value?.al
 let reportRevision = 0
 const reportError = ref('')
 const busy = ref('')
+const confirming = shallowRef(false)
 const success = ref('')
 const failure = ref('')
 const test = ref<{ channel: Channel; message: string; failed: boolean }>()
@@ -83,15 +84,22 @@ async function load(previous?: number) {
   }
 }
 
-/** @param channel 指定渠道时只发送示例，省略时原子保存监控和推送配置 @returns 测试与保存分别在对应操作旁反馈 */
-async function submit(channel?: Channel) {
+/**
+ * @param channel 指定渠道时只发送示例，省略时保存三个分栏
+ * @param confirmation 仅在用户确认本次启动风险后传入
+ * @returns 测试与保存分别在对应操作旁反馈，取消确认保留草稿
+ */
+async function submit(channel?: Channel, confirmation?: Edit['compatibilityConfirmation']) {
   if (!config.value || busy.value) return
   success.value = failure.value = ''
   test.value = undefined
+  confirming.value = !channel && !!config.value.compatibility && !confirmation
+  if (confirming.value) return
   const { settings, revision, hasWebhook } = config.value
   const replace = hasWebhook ? replacing.value : !!draft.value.url || settings.webhook
   const edit: Edit = {
     settings, revision, clearKey: clearKey.value, clearWebhook: clearWebhook.value,
+    compatibilityConfirmation: confirmation,
     sendKey: clearKey.value ? undefined : key.value || undefined,
     webhook: replace && !clearWebhook.value ? draft.value : undefined,
   }
@@ -195,7 +203,14 @@ onUnmounted(() => window.clearInterval(timer))
     <section class="panel">
       <div class="heading">
         <h2>{{ page === '额度预警' ? '预警推送' : '监控与推送' }}</h2>
-        <button class="primary" @click="submit()">保存监控、推送与预警</button>
+        <button v-if="!confirming" class="primary" @click="submit()">保存监控、推送与预警</button>
+      </div>
+      <div v-if="confirming && config.compatibility" class="notice warn" role="alert">
+        <span>{{ config.compatibility.compatibilityWarning }}。保存将重新加载插件，可能启动失败</span>
+        <div class="actions">
+          <button @click="confirming = false">取消</button>
+          <button class="primary" @click="submit(undefined, config.compatibility.compatibilityConfirmation)">确认风险并保存</button>
+        </div>
       </div>
       <div v-if="page === '额度预警'" class="filters">
         <span v-if="settings.serverChan">Server 酱 Max</span>

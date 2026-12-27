@@ -193,7 +193,14 @@ pub async fn admin<T: serde::de::DeserializeOwned>(
         }
     }
     if response.status == 409 {
-        return Err(invalid("实例配置已变更，请刷新后再保存"));
+        // 启动风险与版本冲突共用 409，只展示宿主管理信封的公开提示
+        #[derive(Deserialize)]
+        struct Conflict {
+            message: String,
+        }
+        if let Ok(conflict) = serde_json::from_slice::<Conflict>(&bytes) {
+            return Err(invalid(&conflict.message));
+        }
     }
     if response.status != 200 {
         return Err(invalid(&format!(
